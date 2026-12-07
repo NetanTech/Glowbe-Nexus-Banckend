@@ -15,23 +15,10 @@ import {
 import { authenticateToken, AuthRequest } from "../middleware/auth";
 import { authLimiter, authStrictLimiter } from "../middleware/rateLimit";
 import { emailService } from "../services/emailService";
+import { PUBLIC_USER_FIELDS, type PublicUser } from "../types/user";
+import crypto from "crypto";
 
 const router = express.Router();
-
-const PUBLIC_USER_FIELDS =
-  "user_id, name, email, role, phone_number, email_verified, account_status, created_at, updated_at";
-
-type PublicUser = {
-  user_id: string;
-  name: string;
-  email: string;
-  role: string;
-  phone_number: string | null;
-  email_verified: boolean;
-  account_status: string;
-  created_at: string;
-  updated_at: string;
-};
 
 type AuthUser = PublicUser & {
   password: string | null;
@@ -46,7 +33,9 @@ router.use(["/login", "/register", "/refresh"], authLimiter);
 router.use(
   [
     "/forgot-password",
+    "/verify-reset-code",
     "/reset-password",
+    "/change-password",
     "/verify-email",
     "/resend-verification",
     "/resend-reset-code",
@@ -63,17 +52,80 @@ function expired(value: string | Date | null | undefined) {
   return new Date(value).getTime() < Date.now();
 }
 
+function sameCode(a: string, b: string) {
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+type ResetCheck =
+  | { ok: true; userId: string; tokenVersion: number }
+  | { ok: false; status: number; message: string };
+
+/**
+ * Checks a reset code without consuming it. Wrong guesses count against
+ * OTP_MAX_ATTEMPTS, and the code is burned once they run out.
+ */
+async function checkResetCode(email: string, submitted: string): Promise<ResetCheck> {
+  const user = await queryOne<{
+    user_id: string;
+    reset_otp: string | null;
+    reset_otp_expires_at: string | Date | null;
+    reset_otp_attempts: number | null;
+    token_version: number | null;
+  }>(
+    `select user_id, reset_otp, reset_otp_expires_at, reset_otp_attempts, token_version
+     from users where email = $1`,
+    [email]
+  );
+
+  if (!user || !user.reset_otp) {
+    return { ok: false, status: 400, message: "This code is no longer valid. Request a new one." };
+  }
+
+  if (expired(user.reset_otp_expires_at)) {
+    return { ok: false, status: 400, message: "Reset code expired. Request a new one." };
+  }
+
+  if (!sameCode(user.reset_otp, submitted)) {
+    const attempts = (user.reset_otp_attempts || 0) + 1;
+    const left = OTP_CONFIG.maxAttempts - attempts;
+
+    if (left <= 0) {
+      await query(
+        `update users set reset_otp = null, reset_otp_expires_at = null, reset_otp_attempts = 0
+         where user_id = $1`,
+        [user.user_id]
+      );
+      return { ok: false, status: 429, message: "Too many incorrect attempts. Request a new code." };
+    }
+
+    await query("update users set reset_otp_attempts = $1 where user_id = $2", [attempts, user.user_id]);
+    return {
+      ok: false,
+      status: 400,
+      message: `Invalid reset code. ${left} attempt${left === 1 ? "" : "s"} left.`,
+    };
+  }
+
+  return { ok: true, userId: user.user_id, tokenVersion: user.token_version || 0 };
+}
+
 async function sendCode(email: string, otp: string, purpose: "verify" | "reset") {
   try {
     const result = await emailService.sendOtpEmail(email, otp, purpose);
-    if (result.preview && process.env.NODE_ENV !== "production") {
-      console.log(`[email:dev] to=${email} purpose=${purpose} otp=${otp}`);
-    }
+    const delivered = Boolean(result.queued && !result.preview);
+    // Only expose the code outside production when inbox delivery failed.
+    const devCode =
+      process.env.NODE_ENV !== "production" && !delivered ? otp : undefined;
+    return { delivered, provider: result.provider, devCode };
   } catch (error) {
     console.error("OTP email failed:", error);
     if (process.env.NODE_ENV !== "production") {
-      console.log(`[email:dev] to=${email} purpose=${purpose} otp=${otp}`);
+      console.warn(`[email:dev] purpose=${purpose} to=${email} code=${otp}`);
+      return { delivered: false, provider: "console", devCode: otp };
     }
+    return { delivered: false, provider: "none" };
   }
 }
 
@@ -146,17 +198,21 @@ router.post("/register", async (req: Request, res: Response) => {
       return;
     }
 
-    await sendCode(email, otp, "verify");
+    const mail = await sendCode(email, otp, "verify");
 
     const tempToken = generateTemporaryToken(newUser.user_id, email);
 
     res.status(201).json({
       success: true,
-      message: "Account created. Please verify your email.",
+      message: mail.delivered
+        ? "Account created. Please verify your email."
+        : "Account created. Email delivery is offline, use the on-screen code.",
       data: {
         user: newUser,
         email,
         temporaryToken: tempToken,
+        emailDelivered: mail.delivered,
+        ...(mail.devCode ? { devCode: mail.devCode } : {}),
       },
     });
   } catch (error) {
@@ -224,7 +280,7 @@ router.post("/login", async (req: Request, res: Response) => {
         [otp, otpExpiresAt, user.user_id]
       );
 
-      await sendCode(email, otp, "verify");
+      const mail = await sendCode(email, otp, "verify");
 
       const temporaryToken = generateTemporaryToken(user.user_id, email);
 
@@ -235,6 +291,8 @@ router.post("/login", async (req: Request, res: Response) => {
           verification_required: true,
           email,
           temporaryToken,
+          emailDelivered: mail.delivered,
+          ...(mail.devCode ? { devCode: mail.devCode } : {}),
         },
       });
       return;
@@ -390,11 +448,17 @@ router.post("/resend-verification", async (req: Request, res: Response) => {
       [otp, otpExpiresAt, user.user_id]
     );
 
-    await sendCode(email, otp, "verify");
+    const mail = await sendCode(email, otp, "verify");
 
     res.json({
       success: true,
-      message: "Verification code sent",
+      message: mail.delivered
+        ? "Verification code sent"
+        : "Email delivery is offline. Use the on-screen code.",
+      data: {
+        emailDelivered: mail.delivered,
+        ...(mail.devCode ? { devCode: mail.devCode } : {}),
+      },
     });
   } catch (error) {
     console.error("Resend verification error:", error);
@@ -422,24 +486,33 @@ router.post("/forgot-password", async (req: Request, res: Response) => {
       [email]
     );
 
+    let mail: Awaited<ReturnType<typeof sendCode>> | null = null;
+
     if (user) {
       const otp = generateSecureOTP();
       const otpExpiresAt = new Date(Date.now() + OTP_CONFIG.expiresIn * 1000);
 
       await query(
         `update users
-         set reset_otp = $1, reset_otp_expires_at = $2, updated_at = now()
+         set reset_otp = $1, reset_otp_expires_at = $2, reset_otp_attempts = 0, updated_at = now()
          where user_id = $3`,
         [otp, otpExpiresAt, user.user_id]
       );
 
-      await sendCode(email, otp, "reset");
+      mail = await sendCode(email, otp, "reset");
     }
 
     res.json({
       success: true,
-      message: "If an account exists, a reset code has been sent",
-      data: { email },
+      message:
+        mail && !mail.delivered
+          ? "Email delivery is offline. Use the on-screen code to continue."
+          : "If an account exists, a reset code has been sent",
+      data: {
+        email,
+        emailDelivered: mail?.delivered ?? false,
+        ...(mail?.devCode ? { devCode: mail.devCode } : {}),
+      },
     });
   } catch (error) {
     console.error("Forgot password error:", error);
@@ -462,24 +535,60 @@ router.post("/resend-reset-code", async (req: Request, res: Response) => {
       [email]
     );
 
+    let mail: Awaited<ReturnType<typeof sendCode>> | null = null;
+
     if (user) {
       const otp = generateSecureOTP();
       const otpExpiresAt = new Date(Date.now() + OTP_CONFIG.expiresIn * 1000);
       await query(
         `update users
-         set reset_otp = $1, reset_otp_expires_at = $2, updated_at = now()
+         set reset_otp = $1, reset_otp_expires_at = $2, reset_otp_attempts = 0, updated_at = now()
          where user_id = $3`,
         [otp, otpExpiresAt, user.user_id]
       );
-      await sendCode(email, otp, "reset");
+      mail = await sendCode(email, otp, "reset");
     }
 
     res.json({
       success: true,
-      message: "If an account exists, a reset code has been sent",
+      message:
+        mail && !mail.delivered
+          ? "Email delivery is offline. Use the on-screen code to continue."
+          : "If an account exists, a reset code has been sent",
+      data: {
+        emailDelivered: mail?.delivered ?? false,
+        ...(mail?.devCode ? { devCode: mail.devCode } : {}),
+      },
     });
   } catch (error) {
     console.error("Resend reset code error:", error);
+    res.status(500).json({ success: false, message: "Something went wrong!" });
+  }
+});
+
+// ============================================================
+// VERIFY RESET CODE (checks the code before the new-password step)
+// ============================================================
+router.post("/verify-reset-code", async (req: Request, res: Response) => {
+  try {
+    const { email: rawEmail, otp, code } = req.body;
+    const email = typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+    const submitted = String(otp || code || "").trim();
+
+    if (!email || !submitted) {
+      res.status(400).json({ success: false, message: "Email and code are required" });
+      return;
+    }
+
+    const check = await checkResetCode(email, submitted);
+    if ("status" in check) {
+      res.status(check.status).json({ success: false, message: check.message });
+      return;
+    }
+
+    res.json({ success: true, message: "Code verified" });
+  } catch (error) {
+    console.error("Verify reset code error:", error);
     res.status(500).json({ success: false, message: "Something went wrong!" });
   }
 });
@@ -508,40 +617,28 @@ router.post("/reset-password", async (req: Request, res: Response) => {
       return;
     }
 
-    const user = await queryOne<{
-      user_id: string;
-      reset_otp: string | null;
-      reset_otp_expires_at: string | Date | null;
-      token_version: number | null;
-    }>(
-      `select user_id, reset_otp, reset_otp_expires_at, token_version
-       from users where email = $1`,
-      [email]
-    );
-
-    if (!user || !user.reset_otp || user.reset_otp !== submitted) {
-      res.status(400).json({ success: false, message: "Invalid reset code" });
-      return;
-    }
-
-    if (expired(user.reset_otp_expires_at)) {
-      res.status(400).json({ success: false, message: "Reset code expired" });
+    const check = await checkResetCode(email, submitted);
+    if ("status" in check) {
+      res.status(check.status).json({ success: false, message: check.message });
       return;
     }
 
     const hashedPassword = await hashPassword(password);
-    const nextVersion = (user.token_version || 0) + 1;
 
+    // Bumping token_version signs out every existing session.
     await query(
       `update users
        set password = $1,
            reset_otp = null,
            reset_otp_expires_at = null,
+           reset_otp_attempts = 0,
            token_version = $2,
            updated_at = now()
        where user_id = $3`,
-      [hashedPassword, nextVersion, user.user_id]
+      [hashedPassword, check.tokenVersion + 1, check.userId]
     );
+
+    emailService.sendPasswordChangedEmail(email).catch((error) => console.error("Password changed email failed:", error));
 
     res.json({
       success: true,
@@ -549,6 +646,67 @@ router.post("/reset-password", async (req: Request, res: Response) => {
     });
   } catch (error) {
     console.error("Reset password error:", error);
+    res.status(500).json({ success: false, message: "Something went wrong!" });
+  }
+});
+
+// ============================================================
+// CHANGE PASSWORD (signed in)
+// ============================================================
+router.post("/change-password", authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const { currentPassword, newPassword } = req.body;
+
+    if (typeof currentPassword !== "string" || typeof newPassword !== "string" || !currentPassword || !newPassword) {
+      res.status(400).json({ success: false, message: "Current and new password are required" });
+      return;
+    }
+
+    const user = await queryOne<{ user_id: string; email: string; password: string | null; token_version: number | null }>(
+      "select user_id, email, password, token_version from users where user_id = $1",
+      [req.user!.id]
+    );
+
+    if (!user || !hasLocalPassword(user) || !user.password) {
+      res.status(400).json({ success: false, message: "This account doesn't have a password yet" });
+      return;
+    }
+
+    if (!(await comparePassword(currentPassword, user.password))) {
+      res.status(400).json({ success: false, field: "currentPassword", message: "That password is incorrect" });
+      return;
+    }
+
+    const passwordCheck = validatePassword(newPassword);
+    if (!passwordCheck.isValid) {
+      res.status(400).json({ success: false, field: "newPassword", message: passwordCheck.message });
+      return;
+    }
+
+    if (await comparePassword(newPassword, user.password)) {
+      res.status(400).json({ success: false, field: "newPassword", message: "Choose a password you haven't used here before" });
+      return;
+    }
+
+    const nextVersion = (user.token_version || 0) + 1;
+    await query(
+      `update users set password = $1, token_version = $2, updated_at = now() where user_id = $3`,
+      [await hashPassword(newPassword), nextVersion, user.user_id]
+    );
+
+    emailService.sendPasswordChangedEmail(user.email).catch((error) => console.error("Password changed email failed:", error));
+
+    // Other sessions are signed out by the version bump; this device gets fresh tokens.
+    res.json({
+      success: true,
+      message: "Password updated",
+      data: {
+        accessToken: generateAccessToken(user.user_id, user.email, nextVersion),
+        refreshToken: generateRefreshToken(user.user_id, nextVersion),
+      },
+    });
+  } catch (error) {
+    console.error("Change password error:", error);
     res.status(500).json({ success: false, message: "Something went wrong!" });
   }
 });

@@ -20,7 +20,8 @@ const USER_SELECT = `
   name,
   role,
   account_status,
-  email_verified
+  email_verified,
+  token_version
 `;
 
 export const authenticateToken = async (
@@ -43,6 +44,7 @@ export const authenticateToken = async (
       userId: string;
       email: string;
       type?: string;
+      tv?: number;
     };
 
     if (decoded.type && decoded.type !== "access") {
@@ -57,6 +59,7 @@ export const authenticateToken = async (
       role: "user" | "admin";
       account_status: "active" | "suspended" | "banned" | "pending";
       email_verified: boolean;
+      token_version: number | null;
     }>(
       `select ${USER_SELECT} from users where user_id = $1`,
       [decoded.userId]
@@ -64,6 +67,12 @@ export const authenticateToken = async (
 
     if (!user) {
       res.status(401).json({ success: false, message: "User not found" });
+      return;
+    }
+
+    // Password resets and changes bump token_version, which retires older tokens.
+    if ((decoded.tv || 0) !== (user.token_version || 0)) {
+      res.status(401).json({ success: false, message: "Session expired. Please sign in again." });
       return;
     }
 

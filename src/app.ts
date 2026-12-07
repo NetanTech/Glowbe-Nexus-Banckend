@@ -1,6 +1,5 @@
-// src/app.ts
-import dotenv from "dotenv";
-dotenv.config();
+// Load env before any other module reads process.env (import order is hoisted).
+import "dotenv/config";
 
 import express from "express";
 import cors from "cors";
@@ -10,6 +9,8 @@ import morgan from "morgan";
 import { getJwtSecret } from "./config/jwt";
 import { apiLimiter } from "./middleware/rateLimit";
 import authRoutes from "./routes/auth";
+import userRoutes from "./routes/users";
+import { isCloudinaryConfigured } from "./config/cloudinary";
 
 // Fail fast if JWT_SECRET is missing
 getJwtSecret();
@@ -113,6 +114,7 @@ app.get("/health", (_req, res) => {
     status: "OK",
     message: "Glowbe Nexus Backend is running!",
     timestamp: new Date().toISOString(),
+    cloudinary: isCloudinaryConfigured(),
   });
 });
 
@@ -126,6 +128,7 @@ app.get("/", (_req, res) => {
     endpoints: {
       health: "/health",
       auth: "/api/auth",
+      users: "/api/users",
     },
   });
 });
@@ -134,6 +137,7 @@ app.get("/", (_req, res) => {
 // API Routes
 // ====================
 app.use("/api/auth", authRoutes);
+app.use("/api/users", userRoutes);
 
 // ====================
 // Global error handler
@@ -168,7 +172,8 @@ app.use((_req, res) => {
 // Local server only
 // ====================
 app.listen(PORT, () => {
-  console.log(`🚀 Glowbe Nexus Backend running on port ${PORT}`);
+  console.log(`Glowbe Nexus Backend running on port ${PORT}`);
+  console.log(`Cloudinary: ${isCloudinaryConfigured() ? "configured" : "missing"}`);
 });
 
 export default app;

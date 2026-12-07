@@ -20,4 +20,6 @@ create table if not exists public.users (
   updated_at timestamptz not null default now()
 );
 
+alter table public.users add column if not exists reset_otp_attempts integer not null default 0;
+
 create index if not exists users_email_idx on public.users (email);
