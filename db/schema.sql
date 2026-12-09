@@ -22,4 +22,344 @@ create table if not exists public.users (
 
 alter table public.users add column if not exists reset_otp_attempts integer not null default 0;
 
+-- Authenticator app (TOTP) two-factor auth
+alter table public.users add column if not exists totp_secret text;
+alter table public.users add column if not exists totp_pending_secret text;
+alter table public.users add column if not exists totp_enabled boolean not null default false;
+alter table public.users add column if not exists totp_enabled_at timestamptz;
+alter table public.users add column if not exists backup_code_hashes jsonb not null default '[]'::jsonb;
+
 create index if not exists users_email_idx on public.users (email);
+
+-- ============================================================
+-- Wallets (Glowbe-owned balances; payment providers only fund them)
+-- ============================================================
+create table if not exists public.wallets (
+  wallet_id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.users (user_id) on delete cascade,
+  currency text not null check (currency in ('NGN', 'USD')),
+  available numeric(18, 2) not null default 0 check (available >= 0),
+  locked numeric(18, 2) not null default 0 check (locked >= 0),
+  pending numeric(18, 2) not null default 0 check (pending >= 0),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (user_id, currency)
+);
+
+create index if not exists wallets_user_id_idx on public.wallets (user_id);
+
+create table if not exists public.wallet_ledger (
+  entry_id uuid primary key default gen_random_uuid(),
+  wallet_id uuid not null references public.wallets (wallet_id) on delete cascade,
+  user_id uuid not null references public.users (user_id) on delete cascade,
+  currency text not null check (currency in ('NGN', 'USD')),
+  entry_type text not null check (
+    entry_type in ('credit', 'debit', 'lock', 'unlock', 'pending_in', 'pending_out', 'cancel_pending')
+  ),
+  amount numeric(18, 2) not null check (amount > 0),
+  balance_available_after numeric(18, 2) not null,
+  balance_locked_after numeric(18, 2) not null,
+  balance_pending_after numeric(18, 2) not null,
+  reference text not null,
+  provider text,
+  description text,
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  unique (reference, entry_type)
+);
+
+create index if not exists wallet_ledger_user_id_idx on public.wallet_ledger (user_id, created_at desc);
+create index if not exists wallet_ledger_reference_idx on public.wallet_ledger (reference);
+
+create table if not exists public.payment_intents (
+  intent_id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.users (user_id) on delete cascade,
+  currency text not null check (currency in ('NGN', 'USD')),
+  amount numeric(18, 2) not null check (amount > 0),
+  provider text not null check (
+    provider in ('paystack', 'flutterwave', 'moniepoint', 'paypal', 'stripe')
+  ),
+  channel text,
+  status text not null default 'pending'
+    check (status in ('pending', 'processing', 'success', 'failed', 'abandoned')),
+  reference text not null unique,
+  provider_reference text,
+  authorization_url text,
+  metadata jsonb not null default '{}'::jsonb,
+  credited_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists payment_intents_user_id_idx on public.payment_intents (user_id, created_at desc);
+create index if not exists payment_intents_status_idx on public.payment_intents (status);
+
+-- Dedicated virtual accounts (Moniepoint via Monnify) for NGN bank-transfer funding
+create table if not exists public.virtual_accounts (
+  virtual_account_id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.users (user_id) on delete cascade,
+  provider text not null check (provider in ('moniepoint')),
+  currency text not null default 'NGN' check (currency in ('NGN', 'USD')),
+  account_reference text not null unique,
+  account_number text not null,
+  account_name text not null,
+  bank_name text not null,
+  bank_code text,
+  status text not null default 'active' check (status in ('active', 'inactive')),
+  provider_payload jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (user_id, provider, currency)
+);
+
+create index if not exists virtual_accounts_user_id_idx on public.virtual_accounts (user_id);
+create index if not exists virtual_accounts_account_number_idx on public.virtual_accounts (account_number);
+
+-- ============================================================
+-- Academy courses + purchases (one-time commerce products)
+-- ============================================================
+create table if not exists public.academy_courses (
+  course_id text primary key,
+  title text not null,
+  level text not null,
+  description text not null,
+  badge text not null,
+  image_url text,
+  price numeric(18, 2) not null check (price > 0),
+  currency text not null check (currency in ('NGN', 'USD')),
+  access_type text not null check (access_type in ('lifetime', 'days')),
+  access_days integer,
+  access_url text not null default '',
+  link_label text not null default 'Course materials',
+  link_host text not null default 'Google Drive',
+  active boolean not null default true,
+  sort_order integer not null default 0,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.purchases (
+  purchase_id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.users (user_id) on delete cascade,
+  category text not null check (category in ('Courses', 'Mentorship')),
+  product_id text not null,
+  title text not null,
+  badge text,
+  currency text not null check (currency in ('NGN', 'USD')),
+  amount numeric(18, 2) not null check (amount > 0),
+  status text not null default 'Active'
+    check (status in ('Active', 'Payment failed', 'Delivering link', 'Call booked', 'Expired', 'Cancelled')),
+  reference text not null unique,
+  access_url text not null default '',
+  link_label text not null default 'Course materials',
+  link_host text not null default 'Google Drive',
+  plan text,
+  paid_with text,
+  access_starts_at timestamptz not null default now(),
+  access_ends_at timestamptz,
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists purchases_user_id_idx on public.purchases (user_id, created_at desc);
+create index if not exists purchases_product_idx on public.purchases (user_id, product_id, category);
+
+insert into public.academy_courses (
+  course_id, title, level, description, badge, image_url, price, currency,
+  access_type, access_days, access_url, link_label, link_host, sort_order
+) values
+  (
+    'foundation',
+    'Foundation',
+    'Beginner',
+    'Build a solid starting point in financial markets, from forex fundamentals and trading terminology to chart analysis, risk management, and trading psychology.',
+    'Course 01',
+    '/assets/course-foundation.webp',
+    79,
+    'USD',
+    'days',
+    180,
+    'https://drive.google.com/drive/folders/foundation-demo',
+    'Google Drive folder',
+    'Google Drive',
+    1
+  ),
+  (
+    'market-mastery',
+    'Market Mastery',
+    'Intermediate',
+    'Build on your existing knowledge with deeper market-structure concepts, multi-timeframe analysis, trade setups, backtesting, and risk management.',
+    'Course 02',
+    '/assets/course-mastery.webp',
+    149,
+    'USD',
+    'days',
+    180,
+    'https://drive.google.com/drive/folders/1Gx7kQm3VtYpR8sLw2',
+    'Google Drive folder',
+    'Google Drive',
+    2
+  ),
+  (
+    'advanced-strategy',
+    'Advanced Strategy',
+    'Expert',
+    'Explore advanced market analysis, strategy development, trade management, portfolio-level risk, drawdown management, and performance analytics.',
+    'Course 03',
+    '/assets/course-advanced.webp',
+    300000,
+    'NGN',
+    'lifetime',
+    null,
+    'https://www.youtube.com/playlist?list=advanced-strategy-demo',
+    'YouTube playlist',
+    'YouTube',
+    3
+  )
+on conflict (course_id) do update set
+  title = excluded.title,
+  level = excluded.level,
+  description = excluded.description,
+  badge = excluded.badge,
+  image_url = excluded.image_url,
+  price = excluded.price,
+  currency = excluded.currency,
+  access_type = excluded.access_type,
+  access_days = excluded.access_days,
+  access_url = excluded.access_url,
+  link_label = excluded.link_label,
+  link_host = excluded.link_host,
+  sort_order = excluded.sort_order,
+  updated_at = now();
+
+-- ============================================================
+-- Mentorship (PRD: pay → community link; Private = $50 consult → Calendly)
+-- ============================================================
+create table if not exists public.mentorship_tiers (
+  tier_id text primary key,
+  name text not null,
+  billing text not null check (billing in ('monthly', 'application')),
+  price numeric(18, 2),
+  currency text not null default 'USD' check (currency in ('NGN', 'USD')),
+  consultation_fee numeric(18, 2),
+  access_url text not null default '',
+  calendly_url text not null default '',
+  link_label text not null default 'Community invite',
+  link_host text not null default 'WhatsApp',
+  benefits jsonb not null default '[]'::jsonb,
+  published boolean not null default true,
+  sort_order integer not null default 0,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.subscriptions (
+  subscription_id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.users (user_id) on delete cascade,
+  tier_id text not null references public.mentorship_tiers (tier_id),
+  purchase_id uuid references public.purchases (purchase_id) on delete set null,
+  status text not null default 'active'
+    check (status in ('active', 'failed', 'cancelled')),
+  amount numeric(18, 2) not null check (amount > 0),
+  currency text not null check (currency in ('NGN', 'USD')),
+  reference text not null unique,
+  current_period_start timestamptz not null default now(),
+  current_period_end timestamptz not null,
+  cancel_at_period_end boolean not null default false,
+  next_charge_at timestamptz,
+  failed_at timestamptz,
+  member_since timestamptz not null default now(),
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (user_id, tier_id)
+);
+
+create index if not exists subscriptions_user_id_idx on public.subscriptions (user_id);
+
+create table if not exists public.mentorship_applications (
+  application_id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.users (user_id) on delete cascade,
+  full_name text not null,
+  email text not null,
+  phone text not null,
+  professional_level text not null,
+  experience text not null,
+  capital_range text not null,
+  goals text not null,
+  availability text not null,
+  consultation_fee numeric(18, 2) not null,
+  currency text not null default 'USD',
+  status text not null default 'pending'
+    check (status in ('pending', 'booked', 'converted', 'declined')),
+  payment_reference text not null unique,
+  purchase_id uuid references public.purchases (purchase_id) on delete set null,
+  calendly_url text not null default '',
+  agreed_price numeric(18, 2),
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists mentorship_applications_user_id_idx on public.mentorship_applications (user_id);
+
+insert into public.mentorship_tiers (
+  tier_id, name, billing, price, currency, consultation_fee,
+  access_url, calendly_url, link_label, link_host, benefits, sort_order
+) values
+  (
+    'group',
+    'Group Mentorship',
+    'monthly',
+    99,
+    'USD',
+    null,
+    'https://chat.whatsapp.com/KxP9aL2mQ7vR',
+    '',
+    'WhatsApp community',
+    'WhatsApp',
+    '["Monthly subscription","Access to the designated mentorship community","Purchase and subscription status in your account"]'::jsonb,
+    1
+  ),
+  (
+    'premium',
+    'Premium Mentorship',
+    'monthly',
+    199,
+    'USD',
+    null,
+    'https://chat.whatsapp.com/PremiumGlowbeDemo',
+    '',
+    'WhatsApp community',
+    'WhatsApp',
+    '["Monthly subscription","Access to the designated mentorship community","Purchase and subscription status in your account"]'::jsonb,
+    2
+  ),
+  (
+    'private',
+    'Private Mentorship',
+    'application',
+    null,
+    'USD',
+    50,
+    '',
+    'https://calendly.com/glowbe-nexus/private-consult',
+    'Calendly booking',
+    'Calendly',
+    '["$50 non-refundable consultation","Custom private mentorship after conversion","Calendly scheduling link after payment"]'::jsonb,
+    3
+  )
+on conflict (tier_id) do update set
+  name = excluded.name,
+  billing = excluded.billing,
+  price = excluded.price,
+  currency = excluded.currency,
+  consultation_fee = excluded.consultation_fee,
+  access_url = excluded.access_url,
+  calendly_url = excluded.calendly_url,
+  link_label = excluded.link_label,
+  link_host = excluded.link_host,
+  benefits = excluded.benefits,
+  sort_order = excluded.sort_order,
+  updated_at = now();

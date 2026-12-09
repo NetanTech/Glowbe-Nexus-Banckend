@@ -143,3 +143,71 @@ export const authenticateTemporary = async (
     });
   }
 };
+
+/** Password already checked; waiting for authenticator / backup code. */
+export const authenticatePre2fa = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> => {
+  try {
+    const authHeader = req.headers.authorization;
+    const token = authHeader?.startsWith("Bearer ")
+      ? authHeader.slice(7)
+      : undefined;
+
+    if (!token) {
+      res.status(401).json({ success: false, message: "2FA session required" });
+      return;
+    }
+
+    const decoded = jwt.verify(token, getJwtSecret()) as {
+      userId: string;
+      email: string;
+      type?: string;
+      tv?: number;
+    };
+
+    if (decoded.type !== "pre2fa") {
+      res.status(401).json({ success: false, message: "Invalid 2FA session" });
+      return;
+    }
+
+    const user = await queryOne<{
+      user_id: string;
+      email: string;
+      name: string;
+      role: "user" | "admin";
+      account_status: "active" | "suspended" | "banned" | "pending";
+      email_verified: boolean;
+      token_version: number | null;
+      totp_enabled: boolean | null;
+    }>(
+      `select ${USER_SELECT}, totp_enabled from users where user_id = $1`,
+      [decoded.userId]
+    );
+
+    if (!user || !user.totp_enabled) {
+      res.status(401).json({ success: false, message: "Invalid 2FA session" });
+      return;
+    }
+
+    if ((decoded.tv || 0) !== (user.token_version || 0)) {
+      res.status(401).json({ success: false, message: "Session expired. Please sign in again." });
+      return;
+    }
+
+    req.user = {
+      id: user.user_id,
+      email: user.email,
+      name: user.name,
+      role: user.role,
+      account_status: user.account_status,
+      email_verified: Boolean(user.email_verified),
+    };
+
+    next();
+  } catch {
+    res.status(401).json({ success: false, message: "Invalid or expired 2FA session" });
+  }
+};

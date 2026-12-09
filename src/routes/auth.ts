@@ -6,6 +6,7 @@ import {
   generateAccessToken,
   generateRefreshToken,
   generateTemporaryToken,
+  generatePre2faToken,
   generateSecureOTP,
   validateEmail,
   validatePassword,
@@ -16,6 +17,7 @@ import { authenticateToken, AuthRequest } from "../middleware/auth";
 import { authLimiter, authStrictLimiter } from "../middleware/rateLimit";
 import { emailService } from "../services/emailService";
 import { PUBLIC_USER_FIELDS, type PublicUser } from "../types/user";
+import { ensureUserWallets } from "../services/walletService";
 import crypto from "crypto";
 
 const router = express.Router();
@@ -27,6 +29,7 @@ type AuthUser = PublicUser & {
   email_otp_expires_at: string | Date | null;
   reset_otp: string | null;
   reset_otp_expires_at: string | Date | null;
+  totp_enabled?: boolean;
 };
 
 router.use(["/login", "/register", "/refresh"], authLimiter);
@@ -198,6 +201,9 @@ router.post("/register", async (req: Request, res: Response) => {
       return;
     }
 
+    // PRD: every user gets separate NGN and USD wallets at registration.
+    await ensureUserWallets(newUser.user_id);
+
     const mail = await sendCode(email, otp, "verify");
 
     const tempToken = generateTemporaryToken(newUser.user_id, email);
@@ -299,10 +305,24 @@ router.post("/login", async (req: Request, res: Response) => {
     }
 
     const tokenVersion = user.token_version || 0;
+    const { password: _pw, token_version: _tv, ...safeUser } = user;
+
+    if (user.totp_enabled) {
+      const pre2faToken = generatePre2faToken(user.user_id, user.email, tokenVersion);
+      res.json({
+        success: true,
+        message: "Enter your authenticator code to finish signing in",
+        data: {
+          requires2fa: true,
+          pre2faToken,
+          email: user.email,
+        },
+      });
+      return;
+    }
+
     const accessToken = generateAccessToken(user.user_id, user.email, tokenVersion);
     const refreshToken = generateRefreshToken(user.user_id, tokenVersion);
-
-    const { password: _pw, token_version: _tv, ...safeUser } = user;
 
     res.json({
       success: true,

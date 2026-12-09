@@ -71,6 +71,25 @@ export const generateTemporaryToken = (
   );
 };
 
+/** Issued after password check when TOTP is enabled. Exchanged for a full session after 2FA. */
+export const generatePre2faToken = (
+  userId: string,
+  email: string,
+  tokenVersion: number = 0
+): string => {
+  return jwt.sign(
+    {
+      userId,
+      email,
+      type: "pre2fa",
+      tv: tokenVersion,
+      iat: Math.floor(Date.now() / 1000),
+    },
+    getJwtSecret(),
+    { expiresIn: JWT_TEMP_EXPIRES_IN }
+  );
+};
+
 export const verifyToken = (token: string): any => {
   try {
     return jwt.verify(token, getJwtSecret());

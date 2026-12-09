@@ -9,7 +9,13 @@ import morgan from "morgan";
 import { getJwtSecret } from "./config/jwt";
 import { apiLimiter } from "./middleware/rateLimit";
 import authRoutes from "./routes/auth";
+import twofaRoutes from "./routes/twofa";
 import userRoutes from "./routes/users";
+import walletRoutes from "./routes/wallets";
+import paymentRoutes, { paystackWebhookHandler } from "./routes/payments";
+import moniepointRoutes, { moniepointWebhookHandler } from "./routes/moniepoint";
+import academyRoutes from "./routes/academy";
+import mentorshipRoutes from "./routes/mentorship";
 import { isCloudinaryConfigured } from "./config/cloudinary";
 
 // Fail fast if JWT_SECRET is missing
@@ -102,6 +108,18 @@ app.use(
   })
 );
 
+// Provider webhooks need the raw body for signature verification.
+app.post(
+  "/api/payments/paystack/webhook",
+  express.raw({ type: "application/json" }),
+  paystackWebhookHandler
+);
+app.post(
+  "/api/payments/moniepoint/webhook",
+  express.raw({ type: "application/json" }),
+  moniepointWebhookHandler
+);
+
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true }));
 app.use("/api", apiLimiter);
@@ -128,7 +146,12 @@ app.get("/", (_req, res) => {
     endpoints: {
       health: "/health",
       auth: "/api/auth",
+      twofa: "/api/auth/2fa",
       users: "/api/users",
+      wallets: "/api/wallets",
+      payments: "/api/payments",
+      academy: "/api/academy",
+      mentorship: "/api/mentorship",
     },
   });
 });
@@ -136,8 +159,14 @@ app.get("/", (_req, res) => {
 // ====================
 // API Routes
 // ====================
+app.use("/api/auth/2fa", twofaRoutes);
 app.use("/api/auth", authRoutes);
 app.use("/api/users", userRoutes);
+app.use("/api/wallets", walletRoutes);
+app.use("/api/payments/moniepoint", moniepointRoutes);
+app.use("/api/payments", paymentRoutes);
+app.use("/api/academy", academyRoutes);
+app.use("/api/mentorship", mentorshipRoutes);
 
 // ====================
 // Global error handler

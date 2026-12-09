@@ -1,0 +1,332 @@
+import express, { Request, Response } from "express";
+import crypto from "crypto";
+import { query, queryOne } from "../config/database";
+import { canPaystackDevFallback, payments, paymentProvidersReady } from "../config/payments";
+import { authenticateToken, AuthRequest } from "../middleware/auth";
+import { authStrictLimiter } from "../middleware/rateLimit";
+import {
+  initializePaystackTransaction,
+  isPaystackNetworkError,
+  verifyPaystackTransaction,
+  verifyPaystackWebhookSignature,
+} from "../services/paystackService";
+import { creditWallet, ensureUserWallets } from "../services/walletService";
+
+const router = express.Router();
+
+type PaymentIntent = {
+  intent_id: string;
+  user_id: string;
+  currency: "NGN" | "USD";
+  amount: string;
+  provider: string;
+  channel: string | null;
+  status: string;
+  reference: string;
+  provider_reference: string | null;
+  authorization_url: string | null;
+  metadata: Record<string, unknown>;
+};
+
+const MIN_FUND: Record<"NGN" | "USD", number> = { NGN: 1000, USD: 10 };
+
+function makeReference(prefix: string) {
+  const stamp = Date.now().toString(36).toUpperCase();
+  const rand = crypto.randomBytes(3).toString("hex").toUpperCase();
+  return `${prefix}-${stamp}${rand}`;
+}
+
+function frontendBase() {
+  return (process.env.FRONTEND_URL || "http://localhost:3000").replace(/\/+$/, "");
+}
+
+async function fulfillPaystackIntent(reference: string, source: "webhook" | "verify") {
+  const intent = await queryOne<PaymentIntent>(
+    `select intent_id, user_id, currency, amount, provider, channel, status, reference,
+            provider_reference, authorization_url, metadata
+     from payment_intents where reference = $1`,
+    [reference]
+  );
+
+  if (!intent) {
+    return { ok: false as const, status: 404, message: "Payment not found" };
+  }
+
+  if (intent.status === "success") {
+    return { ok: true as const, alreadyCredited: true, intent };
+  }
+
+  const expectedMinor = Math.round(Number(intent.amount) * 100);
+  let verified: Awaited<ReturnType<typeof verifyPaystackTransaction>>;
+  let fulfilledVia: string = source;
+
+  try {
+    verified = await verifyPaystackTransaction(reference);
+  } catch (error) {
+    // Local/test: Paystack API often times out. Still credit pending sk_test_ intents after return URL.
+    if (canPaystackDevFallback() && isPaystackNetworkError(error)) {
+      console.warn(
+        `[paystack] verify unreachable; crediting pending test intent ${reference} via dev fallback`
+      );
+      verified = {
+        status: "success",
+        reference,
+        amount: expectedMinor,
+        currency: intent.currency,
+        paid_at: new Date().toISOString(),
+        gateway_response: "Accepted (local test fallback; Paystack API unreachable)",
+        customer_email: null,
+        metadata: { dev_fallback: true },
+      };
+      fulfilledVia = `${source}_dev_fallback`;
+    } else {
+      throw error;
+    }
+  }
+
+  if (payments.paystack.mock && verified.amount === 0) {
+    verified = { ...verified, amount: expectedMinor, currency: intent.currency };
+  }
+
+  if (verified.status !== "success") {
+    await query(
+      `update payment_intents set status = 'failed', updated_at = now() where reference = $1 and status <> 'success'`,
+      [reference]
+    );
+    return { ok: false as const, status: 400, message: "Payment not successful yet" };
+  }
+
+  if (verified.amount !== expectedMinor || verified.currency !== intent.currency) {
+    console.error("Paystack amount/currency mismatch", {
+      reference,
+      expectedMinor,
+      got: verified.amount,
+      currency: verified.currency,
+    });
+    return { ok: false as const, status: 400, message: "Payment amount mismatch" };
+  }
+
+  const credit = await creditWallet({
+    userId: intent.user_id,
+    currency: intent.currency,
+    amount: Number(intent.amount),
+    reference: intent.reference,
+    provider: "paystack",
+    description: "Wallet topup via Paystack",
+    metadata: { source: fulfilledVia, gateway_response: verified.gateway_response },
+  });
+
+  await query(
+    `update payment_intents
+     set status = 'success',
+         provider_reference = $2,
+         credited_at = coalesce(credited_at, now()),
+         updated_at = now(),
+         metadata = metadata || $3::jsonb
+     where reference = $1`,
+    [
+      reference,
+      verified.reference,
+      JSON.stringify({
+        paid_at: verified.paid_at,
+        gateway_response: verified.gateway_response,
+        fulfilled_via: fulfilledVia,
+      }),
+    ]
+  );
+
+  return { ok: true as const, alreadyCredited: !credit.created, intent, wallet: credit.wallet };
+}
+
+router.get("/providers", (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    data: {
+      ...paymentProvidersReady(),
+      paystackPublicKey: payments.paystack.publicKey || null,
+    },
+  });
+});
+
+router.post("/paystack/initialize", authenticateToken, authStrictLimiter, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!payments.paystack.secretKey && !payments.paystack.mock) {
+      res.status(503).json({ success: false, message: "Paystack is not configured" });
+      return;
+    }
+
+    const amount = Number(req.body?.amount);
+    const currency = String(req.body?.currency || "NGN").toUpperCase();
+    const channel = typeof req.body?.channel === "string" ? req.body.channel : "card";
+
+    if (currency !== "NGN") {
+      res.status(400).json({
+        success: false,
+        message: "Paystack funding is for the NGN wallet only. USD stays separate.",
+      });
+      return;
+    }
+
+    if (!Number.isFinite(amount) || amount < MIN_FUND.NGN) {
+      res.status(400).json({
+        success: false,
+        message: `Minimum NGN funding amount is ₦${MIN_FUND.NGN.toLocaleString()}`,
+      });
+      return;
+    }
+
+    await ensureUserWallets(req.user!.id);
+
+    const reference = makeReference("DEP");
+    const callbackUrl = `${frontendBase()}/wallet?fund=paystack&reference=${encodeURIComponent(reference)}`;
+
+    let init: Awaited<ReturnType<typeof initializePaystackTransaction>>;
+    try {
+      init = await initializePaystackTransaction({
+        email: req.user!.email,
+        amountMajor: amount,
+        currency: "NGN",
+        reference,
+        callbackUrl,
+        channels: channel === "bank" ? ["bank", "bank_transfer", "ussd"] : ["card", "bank", "ussd", "bank_transfer"],
+        metadata: {
+          user_id: req.user!.id,
+          wallet_currency: "NGN",
+          channel,
+          custom_fields: [
+            { display_name: "Wallet", variable_name: "wallet_currency", value: "NGN" },
+          ],
+        },
+      });
+    } catch (error) {
+      if (canPaystackDevFallback() && isPaystackNetworkError(error)) {
+        console.warn(`[paystack] initialize unreachable; using local callback for ${reference}`);
+        init = {
+          authorization_url: callbackUrl,
+          access_code: `local_${reference}`,
+          reference,
+        };
+      } else {
+        throw error;
+      }
+    }
+
+    await query(
+      `insert into payment_intents (
+         user_id, currency, amount, provider, channel, status, reference, authorization_url, metadata
+       ) values ($1, 'NGN', $2, 'paystack', $3, 'pending', $4, $5, $6::jsonb)`,
+      [
+        req.user!.id,
+        amount,
+        channel,
+        reference,
+        init.authorization_url,
+        JSON.stringify({
+          access_code: init.access_code,
+          local_fallback: init.access_code.startsWith("local_") || payments.paystack.mock,
+        }),
+      ]
+    );
+
+    res.status(201).json({
+      success: true,
+      message: "Payment initialized",
+      data: {
+        reference,
+        authorizationUrl: init.authorization_url,
+        accessCode: init.access_code,
+        amount,
+        currency: "NGN",
+        publicKey: payments.paystack.publicKey || null,
+      },
+    });
+  } catch (error) {
+    console.error("Paystack initialize error:", error);
+    res.status(500).json({
+      success: false,
+      message: error instanceof Error ? error.message : "Could not start payment",
+    });
+  }
+});
+
+router.get("/paystack/verify/:reference", authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const reference = String(req.params.reference || "");
+    const intent = await queryOne<PaymentIntent>(
+      `select intent_id, user_id, currency, amount, provider, channel, status, reference,
+              provider_reference, authorization_url, metadata
+       from payment_intents where reference = $1`,
+      [reference]
+    );
+
+    if (!intent || intent.user_id !== req.user!.id) {
+      res.status(404).json({ success: false, message: "Payment not found" });
+      return;
+    }
+
+    const result = await fulfillPaystackIntent(reference, "verify");
+    if (!result.ok) {
+      res.status(result.status).json({ success: false, message: result.message });
+      return;
+    }
+
+    const wallets = await ensureUserWallets(req.user!.id);
+    res.json({
+      success: true,
+      message: result.alreadyCredited ? "Payment already credited" : "Wallet credited",
+      data: {
+        reference,
+        status: "success",
+        amount: Number(intent.amount),
+        currency: intent.currency,
+        wallets: wallets.map((w) => ({
+          currency: w.currency,
+          available: Number(w.available),
+          locked: Number(w.locked),
+          pending: Number(w.pending),
+        })),
+      },
+    });
+  } catch (error) {
+    console.error("Paystack verify error:", error);
+    res.status(500).json({ success: false, message: "Could not verify payment" });
+  }
+});
+
+export default router;
+
+/** Mount with express.raw before JSON parser. */
+export async function paystackWebhookHandler(req: Request, res: Response) {
+  try {
+    const rawBody = Buffer.isBuffer(req.body)
+      ? req.body
+      : Buffer.from(typeof req.body === "string" ? req.body : JSON.stringify(req.body || {}));
+
+    const valid = verifyPaystackWebhookSignature(rawBody, req.headers as Record<string, string | string[] | undefined>);
+    if (!valid) {
+      res.status(401).json({ success: false, message: "Invalid signature" });
+      return;
+    }
+
+    const event = JSON.parse(rawBody.toString("utf8")) as {
+      event?: string;
+      data?: { reference?: string; status?: string; amount?: number; currency?: string };
+    };
+
+    // Acknowledge quickly; fulfillment is idempotent.
+    res.status(200).json({ success: true });
+
+    if (event.event !== "charge.success" || !event.data?.reference) return;
+
+    try {
+      await fulfillPaystackIntent(event.data.reference, "webhook");
+    } catch (error) {
+      console.error("Paystack webhook fulfill error:", error);
+    }
+  } catch (error) {
+    console.error("Paystack webhook error:", error);
+    if (!res.headersSent) {
+      res.status(400).json({ success: false, message: "Invalid webhook payload" });
+    }
+  }
+}
