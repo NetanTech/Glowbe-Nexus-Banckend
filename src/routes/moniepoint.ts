@@ -3,47 +3,16 @@ import { query, queryOne } from "../config/database";
 import { paymentProvidersReady } from "../config/payments";
 import { authenticateToken, AuthRequest } from "../middleware/auth";
 import { authStrictLimiter } from "../middleware/rateLimit";
+import { verifyMoniepointWebhookSignature } from "../services/moniepointService";
 import {
-  pickMoniepointAccount,
-  reserveMoniepointAccount,
-  verifyMoniepointWebhookSignature,
-} from "../services/moniepointService";
+  getMoniepointAccount,
+  provisionMoniepointAccount,
+  serializeVirtualAccount as serializeAccount,
+  type VirtualAccountRow,
+} from "../services/virtualAccountService";
 import { creditWallet, ensureUserWallets } from "../services/walletService";
 
 const router = express.Router();
-
-type VirtualAccountRow = {
-  virtual_account_id: string;
-  user_id: string;
-  provider: string;
-  currency: string;
-  account_reference: string;
-  account_number: string;
-  account_name: string;
-  bank_name: string;
-  bank_code: string | null;
-  status: string;
-};
-
-type PublicUserLite = {
-  user_id: string;
-  name: string;
-  email: string;
-};
-
-function serializeAccount(row: VirtualAccountRow) {
-  return {
-    provider: "moniepoint" as const,
-    currency: "NGN" as const,
-    bankName: row.bank_name,
-    bankCode: row.bank_code,
-    accountNumber: row.account_number,
-    accountName: row.account_name,
-    accountReference: row.account_reference,
-    displayNumber: row.account_number.replace(/(\d{4})(?=\d)/g, "$1 ").trim(),
-    status: row.status,
-  };
-}
 
 router.get("/status", (_req: Request, res: Response) => {
   res.json({
@@ -67,24 +36,11 @@ router.post("/account", authenticateToken, authStrictLimiter, async (req: AuthRe
       return;
     }
 
-    await ensureUserWallets(req.user!.id);
-
-    const existing = await queryOne<VirtualAccountRow>(
-      `select virtual_account_id, user_id, provider, currency, account_reference,
-              account_number, account_name, bank_name, bank_code, status
-       from virtual_accounts
-       where user_id = $1 and provider = 'moniepoint' and currency = 'NGN'`,
-      [req.user!.id]
-    );
-
-    if (existing && existing.status === "active") {
-      res.json({ success: true, data: { account: serializeAccount(existing), created: false } });
-      return;
-    }
-
     const bvn = typeof req.body?.bvn === "string" ? req.body.bvn.replace(/\D/g, "") : "";
     const nin = typeof req.body?.nin === "string" ? req.body.nin.replace(/\D/g, "") : "";
-    if (!bvn && !nin) {
+
+    const existing = await getMoniepointAccount(req.user!.id);
+    if (!existing && !bvn && !nin) {
       res.status(400).json({
         success: false,
         message: "BVN or NIN is required to create your dedicated Moniepoint account.",
@@ -93,62 +49,15 @@ router.post("/account", authenticateToken, authStrictLimiter, async (req: AuthRe
       return;
     }
 
-    const user = await queryOne<PublicUserLite>(
-      `select user_id, name, email from users where user_id = $1`,
-      [req.user!.id]
-    );
-    if (!user) {
-      res.status(404).json({ success: false, message: "User not found" });
-      return;
-    }
-
-    const accountReference = `GNX-${user.user_id.replace(/-/g, "").slice(0, 24)}`;
-    const reserved = await reserveMoniepointAccount({
-      accountReference,
-      accountName: `Glowbe Nexus / ${user.name}`.slice(0, 100),
-      customerEmail: user.email,
-      customerName: user.name,
+    const result = await provisionMoniepointAccount(req.user!.id, {
       bvn: bvn || undefined,
       nin: nin || undefined,
     });
 
-    const primary = pickMoniepointAccount(reserved.accounts);
-    if (!primary) {
-      res.status(502).json({ success: false, message: "Could not reserve a Moniepoint account" });
-      return;
-    }
-
-    const saved = await queryOne<VirtualAccountRow>(
-      `insert into virtual_accounts (
-         user_id, provider, currency, account_reference, account_number, account_name,
-         bank_name, bank_code, status, provider_payload
-       ) values ($1, 'moniepoint', 'NGN', $2, $3, $4, $5, $6, 'active', $7::jsonb)
-       on conflict (user_id, provider, currency) do update set
-         account_reference = excluded.account_reference,
-         account_number = excluded.account_number,
-         account_name = excluded.account_name,
-         bank_name = excluded.bank_name,
-         bank_code = excluded.bank_code,
-         status = 'active',
-         provider_payload = excluded.provider_payload,
-         updated_at = now()
-       returning virtual_account_id, user_id, provider, currency, account_reference,
-                 account_number, account_name, bank_name, bank_code, status`,
-      [
-        user.user_id,
-        reserved.accountReference,
-        primary.accountNumber,
-        primary.accountName,
-        primary.bankName,
-        primary.bankCode || "50515",
-        JSON.stringify(reserved.raw),
-      ]
-    );
-
-    res.status(201).json({
+    res.status(result.created ? 201 : 200).json({
       success: true,
       message: "Dedicated Moniepoint account ready",
-      data: { account: serializeAccount(saved!), created: true },
+      data: { account: serializeAccount(result.account), created: result.created },
     });
   } catch (error) {
     console.error("Moniepoint account error:", error);
@@ -161,15 +70,9 @@ router.post("/account", authenticateToken, authStrictLimiter, async (req: AuthRe
 
 router.get("/account", authenticateToken, async (req: AuthRequest, res: Response) => {
   try {
-    const existing = await queryOne<VirtualAccountRow>(
-      `select virtual_account_id, user_id, provider, currency, account_reference,
-              account_number, account_name, bank_name, bank_code, status
-       from virtual_accounts
-       where user_id = $1 and provider = 'moniepoint' and currency = 'NGN' and status = 'active'`,
-      [req.user!.id]
-    );
+    const existing = await getMoniepointAccount(req.user!.id);
 
-    if (!existing) {
+    if (!existing || existing.status !== "active") {
       res.status(404).json({
         success: false,
         message: "No dedicated Moniepoint account yet. Create one with your BVN or NIN.",

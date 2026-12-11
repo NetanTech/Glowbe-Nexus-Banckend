@@ -12,10 +12,11 @@ import authRoutes from "./routes/auth";
 import twofaRoutes from "./routes/twofa";
 import userRoutes from "./routes/users";
 import walletRoutes from "./routes/wallets";
-import paymentRoutes, { paystackWebhookHandler } from "./routes/payments";
+import paymentRoutes, { flutterwaveWebhookHandler, paystackWebhookHandler } from "./routes/payments";
 import moniepointRoutes, { moniepointWebhookHandler } from "./routes/moniepoint";
 import academyRoutes from "./routes/academy";
 import mentorshipRoutes from "./routes/mentorship";
+import investmentRoutes from "./routes/investments";
 import { isCloudinaryConfigured } from "./config/cloudinary";
 
 // Fail fast if JWT_SECRET is missing
@@ -119,6 +120,7 @@ app.post(
   express.raw({ type: "application/json" }),
   moniepointWebhookHandler
 );
+app.post("/api/payments/flutterwave/webhook", express.json({ limit: "2mb" }), flutterwaveWebhookHandler);
 
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true }));
@@ -152,6 +154,7 @@ app.get("/", (_req, res) => {
       payments: "/api/payments",
       academy: "/api/academy",
       mentorship: "/api/mentorship",
+      investments: "/api/investments",
     },
   });
 });
@@ -167,6 +170,7 @@ app.use("/api/payments/moniepoint", moniepointRoutes);
 app.use("/api/payments", paymentRoutes);
 app.use("/api/academy", academyRoutes);
 app.use("/api/mentorship", mentorshipRoutes);
+app.use("/api/investments", investmentRoutes);
 
 // ====================
 // Global error handler

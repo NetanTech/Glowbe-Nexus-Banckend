@@ -10,7 +10,12 @@ import {
   verifyPaystackTransaction,
   verifyPaystackWebhookSignature,
 } from "../services/paystackService";
-import { creditWallet, ensureUserWallets } from "../services/walletService";
+import {
+  initializeFlutterwavePayment,
+  verifyFlutterwaveByReference,
+  verifyFlutterwaveWebhookSignature,
+} from "../services/flutterwaveService";
+import { creditWallet, ensureUserWallets, serializeWallet } from "../services/walletService";
 
 const router = express.Router();
 
@@ -144,8 +149,183 @@ router.get("/providers", (_req: Request, res: Response) => {
     data: {
       ...paymentProvidersReady(),
       paystackPublicKey: payments.paystack.publicKey || null,
+      flutterwavePublicKey: payments.flutterwave.publicKey || null,
     },
   });
+});
+
+async function fulfillFlutterwaveIntent(reference: string, source: "webhook" | "verify") {
+  const intent = await queryOne<PaymentIntent>(
+    `select intent_id, user_id, currency, amount, provider, channel, status, reference,
+            provider_reference, authorization_url, metadata
+     from payment_intents where reference = $1`,
+    [reference]
+  );
+
+  if (!intent) {
+    return { ok: false as const, status: 404, message: "Payment not found" };
+  }
+  if (intent.provider !== "flutterwave") {
+    return { ok: false as const, status: 400, message: "Not a Flutterwave payment" };
+  }
+  if (intent.status === "success") {
+    return { ok: true as const, alreadyCredited: true, intent };
+  }
+
+  const expected = Number(intent.amount);
+  const verified = await verifyFlutterwaveByReference(reference);
+
+  if (verified.status !== "successful") {
+    await query(
+      `update payment_intents set status = 'failed', updated_at = now() where reference = $1 and status <> 'success'`,
+      [reference]
+    );
+    return { ok: false as const, status: 400, message: "Payment not successful yet" };
+  }
+
+  if (Math.abs(verified.amount - expected) > 0.01 || verified.currency !== intent.currency) {
+    console.error("Flutterwave amount/currency mismatch", {
+      reference,
+      expected,
+      got: verified.amount,
+      currency: verified.currency,
+    });
+    return { ok: false as const, status: 400, message: "Payment amount mismatch" };
+  }
+
+  const credit = await creditWallet({
+    userId: intent.user_id,
+    currency: intent.currency,
+    amount: expected,
+    reference: intent.reference,
+    provider: "flutterwave",
+    description: "Wallet topup via Flutterwave",
+    metadata: { source, flw_ref: verified.flw_ref, processor_response: verified.processor_response },
+  });
+
+  await query(
+    `update payment_intents
+     set status = 'success',
+         provider_reference = $2,
+         credited_at = coalesce(credited_at, now()),
+         updated_at = now(),
+         metadata = metadata || $3::jsonb
+     where reference = $1`,
+    [
+      reference,
+      verified.flw_ref || verified.tx_ref,
+      JSON.stringify({ fulfilled_via: source, processor_response: verified.processor_response }),
+    ]
+  );
+
+  return { ok: true as const, alreadyCredited: !credit.created, intent, wallet: credit.wallet };
+}
+
+router.post("/flutterwave/initialize", authenticateToken, authStrictLimiter, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!paymentProvidersReady().flutterwave) {
+      res.status(503).json({ success: false, message: "Flutterwave is not configured" });
+      return;
+    }
+
+    const amount = Number(req.body?.amount);
+    const currency = String(req.body?.currency || "NGN").toUpperCase();
+
+    if (currency !== "NGN") {
+      res.status(400).json({
+        success: false,
+        message: "Flutterwave funding is for the NGN wallet only. USD stays separate.",
+      });
+      return;
+    }
+    if (!Number.isFinite(amount) || amount < MIN_FUND.NGN) {
+      res.status(400).json({
+        success: false,
+        message: `Minimum NGN funding amount is ₦${MIN_FUND.NGN.toLocaleString()}`,
+      });
+      return;
+    }
+
+    await ensureUserWallets(req.user!.id);
+
+    const reference = makeReference("FLW");
+    const redirectUrl = `${frontendBase()}/wallet?fund=flutterwave&reference=${encodeURIComponent(reference)}`;
+    const userName = String(req.user?.name || "Glowbe user");
+
+    const init = await initializeFlutterwavePayment({
+      txRef: reference,
+      amount,
+      currency: "NGN",
+      email: req.user!.email,
+      name: userName,
+      redirectUrl,
+      meta: { user_id: req.user!.id, wallet_currency: "NGN" },
+    });
+
+    await query(
+      `insert into payment_intents (
+         user_id, currency, amount, provider, channel, status, reference, authorization_url, metadata
+       ) values ($1, 'NGN', $2, 'flutterwave', 'card', 'pending', $3, $4, $5::jsonb)`,
+      [req.user!.id, amount, reference, init.link, JSON.stringify({ flw_ref: init.flw_ref })]
+    );
+
+    res.status(201).json({
+      success: true,
+      message: "Payment initialized",
+      data: {
+        reference,
+        authorizationUrl: init.link,
+        amount,
+        currency: "NGN",
+        publicKey: payments.flutterwave.publicKey || null,
+      },
+    });
+  } catch (error) {
+    console.error("Flutterwave initialize error:", error);
+    res.status(500).json({
+      success: false,
+      message: error instanceof Error ? error.message : "Could not start Flutterwave payment",
+    });
+  }
+});
+
+router.get("/flutterwave/verify/:reference", authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const reference = String(req.params.reference || "");
+    const intent = await queryOne<PaymentIntent>(
+      `select intent_id, user_id, currency, amount, provider, channel, status, reference,
+              provider_reference, authorization_url, metadata
+       from payment_intents where reference = $1`,
+      [reference]
+    );
+
+    if (!intent || intent.user_id !== req.user!.id) {
+      res.status(404).json({ success: false, message: "Payment not found" });
+      return;
+    }
+
+    const result = await fulfillFlutterwaveIntent(reference, "verify");
+    if (!result.ok) {
+      res.status(result.status).json({ success: false, message: result.message });
+      return;
+    }
+
+    const wallets = await ensureUserWallets(req.user!.id);
+    res.json({
+      success: true,
+      message: result.alreadyCredited ? "Payment already credited" : "Wallet credited",
+      data: {
+        reference,
+        status: "success",
+        amount: Number(intent.amount),
+        currency: intent.currency,
+        wallets: wallets.map(serializeWallet),
+      },
+    });
+  } catch (error) {
+    console.error("Flutterwave verify error:", error);
+    res.status(500).json({ success: false, message: "Could not verify Flutterwave payment" });
+  }
 });
 
 router.post("/paystack/initialize", authenticateToken, authStrictLimiter, async (req: AuthRequest, res: Response) => {
@@ -296,6 +476,37 @@ router.get("/paystack/verify/:reference", authenticateToken, async (req: AuthReq
 export default router;
 
 /** Mount with express.raw before JSON parser. */
+export async function flutterwaveWebhookHandler(req: Request, res: Response) {
+  try {
+    if (!verifyFlutterwaveWebhookSignature(req.headers as Record<string, string | string[] | undefined>)) {
+      res.status(401).json({ success: false, message: "Invalid signature" });
+      return;
+    }
+
+    const event = (typeof req.body === "object" && req.body ? req.body : {}) as {
+      event?: string;
+      data?: { tx_ref?: string; status?: string };
+    };
+
+    res.status(200).json({ success: true });
+
+    const reference = event.data?.tx_ref;
+    if (!reference) return;
+    if (event.data?.status && String(event.data.status).toLowerCase() !== "successful") return;
+
+    try {
+      await fulfillFlutterwaveIntent(reference, "webhook");
+    } catch (error) {
+      console.error("Flutterwave webhook fulfill error:", error);
+    }
+  } catch (error) {
+    console.error("Flutterwave webhook error:", error);
+    if (!res.headersSent) {
+      res.status(400).json({ success: false, message: "Invalid webhook payload" });
+    }
+  }
+}
+
 export async function paystackWebhookHandler(req: Request, res: Response) {
   try {
     const rawBody = Buffer.isBuffer(req.body)

@@ -29,6 +29,13 @@ alter table public.users add column if not exists totp_enabled boolean not null 
 alter table public.users add column if not exists totp_enabled_at timestamptz;
 alter table public.users add column if not exists backup_code_hashes jsonb not null default '[]'::jsonb;
 
+-- Identity captured at sign-up (needed to issue the Moniepoint NGN virtual account)
+alter table public.users add column if not exists identity_country text;
+alter table public.users add column if not exists date_of_birth date;
+alter table public.users add column if not exists bvn_hash text;
+alter table public.users add column if not exists bvn_last4 text;
+alter table public.users add column if not exists identity_submitted_at timestamptz;
+
 create index if not exists users_email_idx on public.users (email);
 
 -- ============================================================
@@ -363,3 +370,29 @@ on conflict (tier_id) do update set
   benefits = excluded.benefits,
   sort_order = excluded.sort_order,
   updated_at = now();
+
+-- ============================================================
+-- Investments (principal locked from wallet until maturity / early exit)
+-- ============================================================
+create table if not exists public.investments (
+  investment_id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.users (user_id) on delete cascade,
+  reference text not null unique,
+  portfolio_id text not null,
+  portfolio_name text not null,
+  currency text not null check (currency in ('NGN', 'USD')),
+  principal numeric(18, 2) not null check (principal > 0),
+  rate numeric(8, 4) not null check (rate > 0),
+  tenure_years integer not null check (tenure_years between 1 and 10),
+  projected_maturity numeric(18, 2) not null check (projected_maturity > 0),
+  status text not null default 'active'
+    check (status in ('active', 'notice', 'matured', 'cancelled')),
+  starts_at date not null default (current_date),
+  matures_at date not null,
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists investments_user_id_idx on public.investments (user_id, created_at desc);
+create index if not exists investments_status_idx on public.investments (status);

@@ -19,26 +19,49 @@ export const payments = {
     encryptionKey: process.env.FLUTTERWAVE_ENCRYPTION_KEY?.trim() || "",
   },
   moniepoint: {
-    // Accept either MONIEPOINT_* or MONNIFY_* names
-    apiKey:
+    // Monnify Basic auth username = API Key / Client ID. Password = Secret Key.
+    // Accept MONIEPOINT_*, MONNIFY_*, and MONIEPOINT_CLIENT_ID aliases.
+    apiKey: (
+      process.env.MONIEPOINT_CLIENT_ID?.trim() ||
       process.env.MONIEPOINT_API_KEY?.trim() ||
       process.env.MONNIFY_API_KEY?.trim() ||
-      "",
-    secretKey:
+      process.env.MONNIFY_CLIENT_ID?.trim() ||
+      ""
+    ).replace(/^["']|["']$/g, ""),
+    secretKey: (
       process.env.MONIEPOINT_SECRET_KEY?.trim() ||
       process.env.MONNIFY_SECRET_KEY?.trim() ||
-      "",
-    contractCode:
+      process.env.MONIEPOINT_CLIENT_SECRET?.trim() ||
+      ""
+    ).replace(/^["']|["']$/g, ""),
+    contractCode: (
       process.env.MONIEPOINT_CONTRACT_CODE?.trim() ||
       process.env.MONNIFY_CONTRACT_CODE?.trim() ||
-      "",
+      ""
+    ).replace(/^["']|["']$/g, ""),
     baseUrl: (
       process.env.MONIEPOINT_BASE_URL?.trim() ||
       process.env.MONNIFY_BASE_URL?.trim() ||
       "https://sandbox.monnify.com"
     ).replace(/\/+$/, ""),
+    /** Issue a local sandbox account instead of calling Monnify (dev only). */
+    mock: ["1", "true", "yes"].includes(
+      String(process.env.MONIEPOINT_MOCK || "").trim().toLowerCase()
+    ),
   },
 };
+
+function moniepointConfigured() {
+  return Boolean(
+    payments.moniepoint.apiKey && payments.moniepoint.secretKey && payments.moniepoint.contractCode
+  );
+}
+
+/** Outside production, fall back to a sandbox account when Monnify keys are missing or mock is on. */
+export function isMoniepointSandbox() {
+  if (payments.moniepoint.mock) return true;
+  return process.env.NODE_ENV !== "production" && !moniepointConfigured();
+}
 
 /** Test secret + non-production: allow local credit when Paystack API is unreachable. */
 export function isPaystackTestMode() {
@@ -62,10 +85,6 @@ export function paymentProvidersReady() {
         payments.flutterwave.secretKey &&
         payments.flutterwave.encryptionKey,
     ),
-    moniepoint: Boolean(
-      payments.moniepoint.apiKey &&
-        payments.moniepoint.secretKey &&
-        payments.moniepoint.contractCode,
-    ),
+    moniepoint: moniepointConfigured() || isMoniepointSandbox(),
   };
 }

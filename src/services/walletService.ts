@@ -256,6 +256,105 @@ export async function debitWallet(params: {
   }
 }
 
+/**
+ * Move available → locked (investments). Idempotent on (reference, entry_type='lock').
+ */
+export async function lockWallet(params: {
+  userId: string;
+  currency: WalletCurrency;
+  amount: number;
+  reference: string;
+  provider?: string;
+  description?: string;
+  metadata?: Record<string, unknown>;
+}): Promise<{ wallet: WalletRow; created: boolean }> {
+  const amount = Number(params.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error("Lock amount must be greater than zero");
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+
+    await client.query(
+      `insert into wallets (user_id, currency)
+       values ($1, $2)
+       on conflict (user_id, currency) do nothing`,
+      [params.userId, params.currency]
+    );
+
+    const existing = await client.query<{ entry_id: string }>(
+      `select entry_id from wallet_ledger
+       where reference = $1 and entry_type = 'lock'
+       limit 1`,
+      [params.reference]
+    );
+    if (existing.rows[0]) {
+      const wallet = await client.query<WalletRow>(
+        `select wallet_id, user_id, currency, available, locked, pending, created_at, updated_at
+         from wallets where user_id = $1 and currency = $2 for update`,
+        [params.userId, params.currency]
+      );
+      await client.query("commit");
+      return { wallet: wallet.rows[0]!, created: false };
+    }
+
+    const lockedRow = await client.query<WalletRow>(
+      `select wallet_id, user_id, currency, available, locked, pending, created_at, updated_at
+       from wallets where user_id = $1 and currency = $2 for update`,
+      [params.userId, params.currency]
+    );
+    const wallet = lockedRow.rows[0];
+    if (!wallet) throw new Error("Wallet not found");
+
+    const available = toMoney(wallet.available);
+    if (available < amount) {
+      throw new Error("Insufficient wallet balance");
+    }
+
+    const nextAvailable = available - amount;
+    const nextLocked = toMoney(wallet.locked) + amount;
+    const updated = await client.query<WalletRow>(
+      `update wallets
+       set available = $1, locked = $2, updated_at = now()
+       where wallet_id = $3
+       returning wallet_id, user_id, currency, available, locked, pending, created_at, updated_at`,
+      [nextAvailable, nextLocked, wallet.wallet_id]
+    );
+    const next = updated.rows[0]!;
+
+    await client.query(
+      `insert into wallet_ledger (
+         wallet_id, user_id, currency, entry_type, amount,
+         balance_available_after, balance_locked_after, balance_pending_after,
+         reference, provider, description, metadata
+       ) values ($1,$2,$3,'lock',$4,$5,$6,$7,$8,$9,$10,$11::jsonb)`,
+      [
+        next.wallet_id,
+        params.userId,
+        params.currency,
+        amount,
+        next.available,
+        next.locked,
+        next.pending,
+        params.reference,
+        params.provider || "investment",
+        params.description || "Funds locked for investment",
+        JSON.stringify(params.metadata || {}),
+      ]
+    );
+
+    await client.query("commit");
+    return { wallet: next, created: true };
+  } catch (error) {
+    await client.query("rollback");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 export async function listLedger(userId: string, limit = 50) {
   return query<LedgerEntry>(
     `select entry_id, wallet_id, user_id, currency, entry_type, amount,

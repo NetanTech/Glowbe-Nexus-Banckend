@@ -1,5 +1,11 @@
+import crypto from "crypto";
 import express, { NextFunction, Response } from "express";
 import multer from "multer";
+import { authStrictLimiter } from "../middleware/rateLimit";
+import {
+  provisionMoniepointAccount,
+  serializeVirtualAccount,
+} from "../services/virtualAccountService";
 import type { UploadApiResponse } from "cloudinary";
 import { queryOne } from "../config/database";
 import { authenticateToken, AuthRequest } from "../middleware/auth";
@@ -113,5 +119,100 @@ router.delete("/me/avatar", authenticateToken, async (req: AuthRequest, res: Res
     res.status(500).json({ success: false, message: "Could not remove your photo. Try again." });
   }
 });
+
+// ============================================================
+// IDENTITY (BVN + DOB) -> DEDICATED MONIEPOINT NGN ACCOUNT
+// ============================================================
+function parseDateOfBirth(raw: unknown): Date | null {
+  if (typeof raw !== "string") return null;
+  const m = raw.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const date = new Date(Date.UTC(y, mo - 1, d));
+  if (date.getUTCFullYear() !== y || date.getUTCMonth() !== mo - 1 || date.getUTCDate() !== d) {
+    return null;
+  }
+  return date;
+}
+
+function ageOn(dob: Date, today = new Date()) {
+  let age = today.getUTCFullYear() - dob.getUTCFullYear();
+  const beforeBirthday =
+    today.getUTCMonth() < dob.getUTCMonth() ||
+    (today.getUTCMonth() === dob.getUTCMonth() && today.getUTCDate() < dob.getUTCDate());
+  if (beforeBirthday) age -= 1;
+  return age;
+}
+
+router.post(
+  "/me/identity",
+  authenticateToken,
+  authStrictLimiter,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      const country = String(req.body?.country || "").trim().toUpperCase();
+      const bvn = String(req.body?.bvn || "").replace(/\D/g, "");
+      const dob = parseDateOfBirth(req.body?.dateOfBirth);
+
+      if (country !== "NG") {
+        res.status(400).json({
+          success: false,
+          field: "country",
+          message: "Only Nigerian IDs are supported right now.",
+        });
+        return;
+      }
+      if (bvn.length !== 11) {
+        res.status(400).json({ success: false, field: "bvn", message: "BVN must be 11 digits." });
+        return;
+      }
+      if (!dob || dob > new Date()) {
+        res.status(400).json({ success: false, field: "dateOfBirth", message: "Enter a valid date of birth." });
+        return;
+      }
+      if (ageOn(dob) < 18) {
+        res.status(400).json({
+          success: false,
+          field: "dateOfBirth",
+          message: "You must be at least 18 years old to open a wallet.",
+        });
+        return;
+      }
+
+      const userId = req.user!.id;
+      const bvnHash = crypto.createHash("sha256").update(`glowbe:bvn:${bvn}`).digest("hex");
+
+      const { account, created } = await provisionMoniepointAccount(userId, { bvn });
+
+      const user = await queryOne<PublicUser>(
+        `update users set
+           identity_country = $1,
+           date_of_birth = $2,
+           bvn_hash = $3,
+           bvn_last4 = $4,
+           identity_submitted_at = now(),
+           updated_at = now()
+         where user_id = $5
+         returning ${PUBLIC_USER_FIELDS}`,
+        [country, dob.toISOString().slice(0, 10), bvnHash, bvn.slice(-4), userId]
+      );
+
+      res.status(created ? 201 : 200).json({
+        success: true,
+        message: "Your NGN wallet is ready",
+        data: { user, account: serializeVirtualAccount(account), created },
+      });
+    } catch (error) {
+      console.error("Identity / Moniepoint provisioning error:", error);
+      const message = error instanceof Error ? error.message : "";
+      res.status(502).json({
+        success: false,
+        message: /bvn|nin|customer|mismatch/i.test(message)
+          ? message
+          : "We couldn't set up your wallet right now. Please try again.",
+      });
+    }
+  }
+);
 
 export default router;

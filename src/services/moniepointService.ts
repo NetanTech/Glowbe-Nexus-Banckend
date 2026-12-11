@@ -4,6 +4,11 @@ import { payments } from "../config/payments";
 type MonnifyAuth = { accessToken: string; expiresAt: number };
 let cachedAuth: MonnifyAuth | null = null;
 
+/** Local SSL inspection can break Monnify leaf verify. Opt-in only via env. */
+if (["1", "true", "yes"].includes(String(process.env.MONIEPOINT_TLS_INSECURE || "").trim().toLowerCase())) {
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+}
+
 export type ReservedAccountBank = {
   bankCode: string;
   bankName: string;
@@ -89,9 +94,37 @@ async function monnifyFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return payload.responseBody;
 }
 
+function parseReservedAccounts(
+  raw: Record<string, unknown>,
+  fallbackName: string
+): ReservedAccountBank[] {
+  const accountsRaw = Array.isArray(raw.accounts) ? raw.accounts : [];
+  const accounts: ReservedAccountBank[] = accountsRaw.map((item) => {
+    const row = item as Record<string, unknown>;
+    return {
+      bankCode: String(row.bankCode || ""),
+      bankName: String(row.bankName || "Moniepoint MFB"),
+      accountNumber: String(row.accountNumber || ""),
+      accountName: String(row.accountName || fallbackName),
+    };
+  });
+
+  // Some responses put the primary account at the top level
+  if (accounts.length === 0 && raw.accountNumber) {
+    accounts.push({
+      bankCode: String(raw.bankCode || "50515"),
+      bankName: String(raw.bankName || "Moniepoint MFB"),
+      accountNumber: String(raw.accountNumber),
+      accountName: String(raw.accountName || fallbackName),
+    });
+  }
+  return accounts;
+}
+
 /**
- * Reserve a dedicated Moniepoint virtual account for NGN bank transfers.
- * Moniepoint MFB bank code is 50515.
+ * Reserve a dedicated virtual account for NGN bank transfers.
+ * Prefers Moniepoint MFB (50515). If that bank is unavailable in sandbox/live,
+ * falls back to all partner banks Monnify returns.
  */
 export async function reserveMoniepointAccount(input: {
   accountReference: string;
@@ -106,45 +139,43 @@ export async function reserveMoniepointAccount(input: {
     throw new Error("BVN or NIN is required to create a dedicated Moniepoint account");
   }
 
-  const body: Record<string, unknown> = {
+  const base: Record<string, unknown> = {
     accountReference: input.accountReference,
     accountName: input.accountName,
     currencyCode: "NGN",
     contractCode,
     customerEmail: input.customerEmail,
     customerName: input.customerName,
-    getAllAvailableBanks: false,
-    preferredBanks: ["50515"], // Moniepoint MFB
   };
-  if (input.bvn) body.bvn = input.bvn;
-  if (input.nin) body.nin = input.nin;
+  if (input.bvn) base.bvn = input.bvn;
+  if (input.nin) base.nin = input.nin;
 
-  const raw = await monnifyFetch<Record<string, unknown>>("/api/v2/bank-transfer/reserved-accounts", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
-
-  const accountsRaw = Array.isArray(raw.accounts) ? raw.accounts : [];
-  const accounts: ReservedAccountBank[] = accountsRaw.map((item) => {
-    const row = item as Record<string, unknown>;
-    return {
-      bankCode: String(row.bankCode || ""),
-      bankName: String(row.bankName || "Moniepoint MFB"),
-      accountNumber: String(row.accountNumber || ""),
-      accountName: String(row.accountName || input.accountName),
-    };
-  });
-
-  // Some responses put the primary account at the top level
-  if (accounts.length === 0 && raw.accountNumber) {
-    accounts.push({
-      bankCode: String(raw.bankCode || "50515"),
-      bankName: String(raw.bankName || "Moniepoint MFB"),
-      accountNumber: String(raw.accountNumber),
-      accountName: String(raw.accountName || input.accountName),
+  let raw: Record<string, unknown>;
+  try {
+    raw = await monnifyFetch<Record<string, unknown>>("/api/v2/bank-transfer/reserved-accounts", {
+      method: "POST",
+      body: JSON.stringify({
+        ...base,
+        getAllAvailableBanks: false,
+        preferredBanks: ["50515"], // Moniepoint MFB
+      }),
+    });
+  } catch (error) {
+    // Sandbox often returns 503 when Moniepoint bank alone is requested.
+    console.warn(
+      "Moniepoint preferred bank reserve failed; falling back to all available banks:",
+      error instanceof Error ? error.message : error
+    );
+    raw = await monnifyFetch<Record<string, unknown>>("/api/v2/bank-transfer/reserved-accounts", {
+      method: "POST",
+      body: JSON.stringify({
+        ...base,
+        getAllAvailableBanks: true,
+      }),
     });
   }
 
+  const accounts = parseReservedAccounts(raw, input.accountName);
   if (!accounts[0]?.accountNumber) {
     throw new Error("Monnify did not return an account number");
   }
