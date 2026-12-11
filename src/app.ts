@@ -44,6 +44,10 @@ const defaultAllowedOrigins = [
   "http://localhost:3000",
   "http://localhost:3001",
   "http://localhost:3002",
+  "https://stagging.glowbenexus.com",
+  "https://staging.glowbenexus.com",
+  "https://glowbenexus.com",
+  "https://www.glowbenexus.com",
 ];
 
 const envOrigins = (process.env.ALLOWED_ORIGINS || "")

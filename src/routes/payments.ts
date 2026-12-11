@@ -41,8 +41,51 @@ function makeReference(prefix: string) {
   return `${prefix}-${stamp}${rand}`;
 }
 
-function frontendBase() {
-  return (process.env.FRONTEND_URL || "http://localhost:3000").replace(/\/+$/, "");
+function normalizeOrigin(value: string) {
+  return value.trim().replace(/\/+$/, "");
+}
+
+function allowedFrontendOrigins() {
+  const defaults = [
+    "http://localhost:3000",
+    "http://localhost:3001",
+    "http://localhost:3002",
+    "https://stagging.glowbenexus.com",
+    "https://staging.glowbenexus.com",
+    "https://glowbenexus.com",
+    "https://www.glowbenexus.com",
+  ];
+  const fromEnv = (process.env.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((o) => normalizeOrigin(o))
+    .filter(Boolean);
+  const frontend = process.env.FRONTEND_URL ? normalizeOrigin(process.env.FRONTEND_URL) : "";
+  return new Set([...defaults.map(normalizeOrigin), ...fromEnv, ...(frontend ? [frontend] : [])]);
+}
+
+/** Prefer the browser origin for payment return URLs so staging never redirects to localhost. */
+function frontendBase(req?: { body?: unknown; headers?: Record<string, unknown> }) {
+  const allowed = allowedFrontendOrigins();
+  const bodyOrigin =
+    typeof (req?.body as { returnOrigin?: unknown } | undefined)?.returnOrigin === "string"
+      ? normalizeOrigin(String((req?.body as { returnOrigin: string }).returnOrigin))
+      : "";
+  if (bodyOrigin && allowed.has(bodyOrigin)) return bodyOrigin;
+
+  const headerOrigin = typeof req?.headers?.origin === "string" ? normalizeOrigin(req.headers.origin) : "";
+  if (headerOrigin && allowed.has(headerOrigin)) return headerOrigin;
+
+  const referer = typeof req?.headers?.referer === "string" ? req.headers.referer : "";
+  if (referer) {
+    try {
+      const origin = normalizeOrigin(new URL(referer).origin);
+      if (allowed.has(origin)) return origin;
+    } catch {
+      // ignore bad referer
+    }
+  }
+
+  return normalizeOrigin(process.env.FRONTEND_URL || "http://localhost:3000");
 }
 
 async function fulfillPaystackIntent(reference: string, source: "webhook" | "verify") {
@@ -249,7 +292,7 @@ router.post("/flutterwave/initialize", authenticateToken, authStrictLimiter, asy
     await ensureUserWallets(req.user!.id);
 
     const reference = makeReference("FLW");
-    const redirectUrl = `${frontendBase()}/wallet?fund=flutterwave&reference=${encodeURIComponent(reference)}`;
+    const redirectUrl = `${frontendBase(req)}/wallet?fund=flutterwave&reference=${encodeURIComponent(reference)}`;
     const userName = String(req.user?.name || "Glowbe user");
 
     const init = await initializeFlutterwavePayment({
@@ -358,7 +401,7 @@ router.post("/paystack/initialize", authenticateToken, authStrictLimiter, async 
     await ensureUserWallets(req.user!.id);
 
     const reference = makeReference("DEP");
-    const callbackUrl = `${frontendBase()}/wallet?fund=paystack&reference=${encodeURIComponent(reference)}`;
+    const callbackUrl = `${frontendBase(req)}/wallet?fund=paystack&reference=${encodeURIComponent(reference)}`;
 
     let init: Awaited<ReturnType<typeof initializePaystackTransaction>>;
     try {
