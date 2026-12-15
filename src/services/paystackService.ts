@@ -64,10 +64,10 @@ async function paystackFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return payload.data;
 }
 
-/** Amount for Paystack must be in the smallest currency unit (kobo for NGN). */
+/** Amount for Paystack must be in the smallest currency unit (kobo / cents). */
 export function toPaystackAmount(amountMajor: number, currency: "NGN" | "USD") {
-  if (currency !== "NGN") {
-    throw new Error("Paystack funding is currently enabled for NGN only");
+  if (currency !== "NGN" && currency !== "USD") {
+    throw new Error("Paystack funding supports NGN and USD only");
   }
   return Math.round(amountMajor * 100);
 }
@@ -79,7 +79,7 @@ export function fromPaystackAmount(amountMinor: number) {
 export async function initializePaystackTransaction(input: {
   email: string;
   amountMajor: number;
-  currency: "NGN";
+  currency: "NGN" | "USD";
   reference: string;
   callbackUrl: string;
   metadata?: Record<string, unknown>;

@@ -16,6 +16,8 @@ import paymentRoutes, { flutterwaveWebhookHandler, paystackWebhookHandler } from
 import moniepointRoutes, { moniepointWebhookHandler } from "./routes/moniepoint";
 import academyRoutes from "./routes/academy";
 import adminAcademyRoutes from "./routes/adminAcademy";
+import adminUsersRoutes from "./routes/adminUsers";
+import adminDashboardRoutes from "./routes/adminDashboard";
 import mentorshipRoutes from "./routes/mentorship";
 import investmentRoutes from "./routes/investments";
 import { isCloudinaryConfigured } from "./config/cloudinary";
@@ -159,6 +161,8 @@ app.get("/", (_req, res) => {
       payments: "/api/payments",
       academy: "/api/academy",
       adminAcademy: "/api/admin/academy",
+      adminUsers: "/api/admin/users",
+      adminDashboard: "/api/admin/dashboard",
       mentorship: "/api/mentorship",
       investments: "/api/investments",
     },
@@ -176,6 +180,8 @@ app.use("/api/payments/moniepoint", moniepointRoutes);
 app.use("/api/payments", paymentRoutes);
 app.use("/api/academy", academyRoutes);
 app.use("/api/admin/academy", adminAcademyRoutes);
+app.use("/api/admin/users", adminUsersRoutes);
+app.use("/api/admin/dashboard", adminDashboardRoutes);
 app.use("/api/mentorship", mentorshipRoutes);
 app.use("/api/investments", investmentRoutes);
 

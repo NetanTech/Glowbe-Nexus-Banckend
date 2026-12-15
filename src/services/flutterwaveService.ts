@@ -18,7 +18,7 @@ export type FlutterwaveInitResult = {
 export async function initializeFlutterwavePayment(input: {
   txRef: string;
   amount: number;
-  currency: "NGN";
+  currency: "NGN" | "USD";
   email: string;
   name: string;
   redirectUrl: string;
@@ -43,7 +43,7 @@ export async function initializeFlutterwavePayment(input: {
       },
       customizations: {
         title: "Glowbe Nexus",
-        description: "NGN wallet top-up",
+        description: `${input.currency} wallet top-up`,
       },
       meta: input.meta || {},
     }),

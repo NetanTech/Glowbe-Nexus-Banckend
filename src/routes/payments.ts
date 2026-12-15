@@ -274,17 +274,22 @@ router.post("/flutterwave/initialize", authenticateToken, authStrictLimiter, asy
     const amount = Number(req.body?.amount);
     const currency = String(req.body?.currency || "NGN").toUpperCase();
 
-    if (currency !== "NGN") {
+    if (currency !== "NGN" && currency !== "USD") {
       res.status(400).json({
         success: false,
-        message: "Flutterwave funding is for the NGN wallet only. USD stays separate.",
+        message: "Flutterwave funding supports NGN and USD wallets only.",
       });
       return;
     }
-    if (!Number.isFinite(amount) || amount < MIN_FUND.NGN) {
+    const walletCurrency = currency as "NGN" | "USD";
+    const minAmount = MIN_FUND[walletCurrency];
+    if (!Number.isFinite(amount) || amount < minAmount) {
       res.status(400).json({
         success: false,
-        message: `Minimum NGN funding amount is ₦${MIN_FUND.NGN.toLocaleString()}`,
+        message:
+          walletCurrency === "NGN"
+            ? `Minimum NGN funding amount is ₦${minAmount.toLocaleString()}`
+            : `Minimum USD funding amount is $${minAmount.toLocaleString()}`,
       });
       return;
     }
@@ -298,18 +303,18 @@ router.post("/flutterwave/initialize", authenticateToken, authStrictLimiter, asy
     const init = await initializeFlutterwavePayment({
       txRef: reference,
       amount,
-      currency: "NGN",
+      currency: walletCurrency,
       email: req.user!.email,
       name: userName,
       redirectUrl,
-      meta: { user_id: req.user!.id, wallet_currency: "NGN" },
+      meta: { user_id: req.user!.id, wallet_currency: walletCurrency },
     });
 
     await query(
       `insert into payment_intents (
          user_id, currency, amount, provider, channel, status, reference, authorization_url, metadata
-       ) values ($1, 'NGN', $2, 'flutterwave', 'card', 'pending', $3, $4, $5::jsonb)`,
-      [req.user!.id, amount, reference, init.link, JSON.stringify({ flw_ref: init.flw_ref })]
+       ) values ($1, $2, $3, 'flutterwave', 'card', 'pending', $4, $5, $6::jsonb)`,
+      [req.user!.id, walletCurrency, amount, reference, init.link, JSON.stringify({ flw_ref: init.flw_ref })]
     );
 
     res.status(201).json({
@@ -319,7 +324,7 @@ router.post("/flutterwave/initialize", authenticateToken, authStrictLimiter, asy
         reference,
         authorizationUrl: init.link,
         amount,
-        currency: "NGN",
+        currency: walletCurrency,
         publicKey: payments.flutterwave.publicKey || null,
       },
     });
@@ -382,18 +387,23 @@ router.post("/paystack/initialize", authenticateToken, authStrictLimiter, async 
     const currency = String(req.body?.currency || "NGN").toUpperCase();
     const channel = typeof req.body?.channel === "string" ? req.body.channel : "card";
 
-    if (currency !== "NGN") {
+    if (currency !== "NGN" && currency !== "USD") {
       res.status(400).json({
         success: false,
-        message: "Paystack funding is for the NGN wallet only. USD stays separate.",
+        message: "Paystack funding supports NGN and USD wallets only.",
       });
       return;
     }
 
-    if (!Number.isFinite(amount) || amount < MIN_FUND.NGN) {
+    const walletCurrency = currency as "NGN" | "USD";
+    const minAmount = MIN_FUND[walletCurrency];
+    if (!Number.isFinite(amount) || amount < minAmount) {
       res.status(400).json({
         success: false,
-        message: `Minimum NGN funding amount is ₦${MIN_FUND.NGN.toLocaleString()}`,
+        message:
+          walletCurrency === "NGN"
+            ? `Minimum NGN funding amount is ₦${minAmount.toLocaleString()}`
+            : `Minimum USD funding amount is $${minAmount.toLocaleString()}`,
       });
       return;
     }
@@ -408,16 +418,21 @@ router.post("/paystack/initialize", authenticateToken, authStrictLimiter, async 
       init = await initializePaystackTransaction({
         email: req.user!.email,
         amountMajor: amount,
-        currency: "NGN",
+        currency: walletCurrency,
         reference,
         callbackUrl,
-        channels: channel === "bank" ? ["bank", "bank_transfer", "ussd"] : ["card", "bank", "ussd", "bank_transfer"],
+        channels:
+          walletCurrency === "USD"
+            ? ["card"]
+            : channel === "bank"
+              ? ["bank", "bank_transfer", "ussd"]
+              : ["card", "bank", "ussd", "bank_transfer"],
         metadata: {
           user_id: req.user!.id,
-          wallet_currency: "NGN",
+          wallet_currency: walletCurrency,
           channel,
           custom_fields: [
-            { display_name: "Wallet", variable_name: "wallet_currency", value: "NGN" },
+            { display_name: "Wallet", variable_name: "wallet_currency", value: walletCurrency },
           ],
         },
       });
@@ -437,9 +452,10 @@ router.post("/paystack/initialize", authenticateToken, authStrictLimiter, async 
     await query(
       `insert into payment_intents (
          user_id, currency, amount, provider, channel, status, reference, authorization_url, metadata
-       ) values ($1, 'NGN', $2, 'paystack', $3, 'pending', $4, $5, $6::jsonb)`,
+       ) values ($1, $2, $3, 'paystack', $4, 'pending', $5, $6, $7::jsonb)`,
       [
         req.user!.id,
+        walletCurrency,
         amount,
         channel,
         reference,
@@ -459,7 +475,7 @@ router.post("/paystack/initialize", authenticateToken, authStrictLimiter, async 
         authorizationUrl: init.authorization_url,
         accessCode: init.access_code,
         amount,
-        currency: "NGN",
+        currency: walletCurrency,
         publicKey: payments.paystack.publicKey || null,
       },
     });

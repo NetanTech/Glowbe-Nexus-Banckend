@@ -2,10 +2,6 @@ import crypto from "crypto";
 import express, { NextFunction, Response } from "express";
 import multer from "multer";
 import { authStrictLimiter } from "../middleware/rateLimit";
-import {
-  provisionMoniepointAccount,
-  serializeVirtualAccount,
-} from "../services/virtualAccountService";
 import type { UploadApiResponse } from "cloudinary";
 import { queryOne } from "../config/database";
 import { authenticateToken, AuthRequest } from "../middleware/auth";
@@ -182,8 +178,8 @@ router.post(
       const userId = req.user!.id;
       const bvnHash = crypto.createHash("sha256").update(`glowbe:bvn:${bvn}`).digest("hex");
 
-      const { account, created } = await provisionMoniepointAccount(userId, { bvn });
-
+      // Identity only. Funds stay in the Glowbe master settlement account;
+      // user balances are tracked on the internal wallets + ledger (no per-user VA).
       const user = await queryOne<PublicUser>(
         `update users set
            identity_country = $1,
@@ -197,19 +193,16 @@ router.post(
         [country, dob.toISOString().slice(0, 10), bvnHash, bvn.slice(-4), userId]
       );
 
-      res.status(created ? 201 : 200).json({
+      res.status(200).json({
         success: true,
-        message: "Your NGN wallet is ready",
-        data: { user, account: serializeVirtualAccount(account), created },
+        message: "Identity saved. Fund your wallet with Paystack or Flutterwave.",
+        data: { user },
       });
     } catch (error) {
-      console.error("Identity / Moniepoint provisioning error:", error);
-      const message = error instanceof Error ? error.message : "";
-      res.status(502).json({
+      console.error("Identity submit error:", error);
+      res.status(500).json({
         success: false,
-        message: /bvn|nin|customer|mismatch/i.test(message)
-          ? message
-          : "We couldn't set up your wallet right now. Please try again.",
+        message: "We couldn't save your identity right now. Please try again.",
       });
     }
   }

@@ -4,12 +4,7 @@ import { paymentProvidersReady } from "../config/payments";
 import { authenticateToken, AuthRequest } from "../middleware/auth";
 import { authStrictLimiter } from "../middleware/rateLimit";
 import { verifyMoniepointWebhookSignature } from "../services/moniepointService";
-import {
-  getMoniepointAccount,
-  provisionMoniepointAccount,
-  serializeVirtualAccount as serializeAccount,
-  type VirtualAccountRow,
-} from "../services/virtualAccountService";
+import { getMoniepointAccount, type VirtualAccountRow } from "../services/virtualAccountService";
 import { creditWallet, ensureUserWallets } from "../services/walletService";
 
 const router = express.Router();
@@ -17,74 +12,33 @@ const router = express.Router();
 router.get("/status", (_req: Request, res: Response) => {
   res.json({
     success: true,
-    data: { configured: paymentProvidersReady().moniepoint },
+    data: {
+      configured: paymentProvidersReady().moniepoint,
+      reservedAccountsEnabled: false,
+      funding: ["paystack", "flutterwave"],
+    },
   });
 });
 
 /**
- * Get or create the user's dedicated Moniepoint NGN virtual account.
- * Body/query may include bvn or nin on first creation (required by Monnify).
+ * Per-user Moniepoint reserved accounts are retired.
+ * Funds settle to the Glowbe master account; balances live on wallets + wallet_ledger.
+ * Webhook below still credits any legacy VA transfers that arrive.
  */
-router.post("/account", authenticateToken, authStrictLimiter, async (req: AuthRequest, res: Response) => {
-  try {
-    if (!paymentProvidersReady().moniepoint) {
-      res.status(503).json({
-        success: false,
-        message:
-          "Moniepoint is not configured yet. Add MONIEPOINT_API_KEY, MONIEPOINT_SECRET_KEY, and MONIEPOINT_CONTRACT_CODE.",
-      });
-      return;
-    }
-
-    const bvn = typeof req.body?.bvn === "string" ? req.body.bvn.replace(/\D/g, "") : "";
-    const nin = typeof req.body?.nin === "string" ? req.body.nin.replace(/\D/g, "") : "";
-
-    const existing = await getMoniepointAccount(req.user!.id);
-    if (!existing && !bvn && !nin) {
-      res.status(400).json({
-        success: false,
-        message: "BVN or NIN is required to create your dedicated Moniepoint account.",
-        field: "bvn",
-      });
-      return;
-    }
-
-    const result = await provisionMoniepointAccount(req.user!.id, {
-      bvn: bvn || undefined,
-      nin: nin || undefined,
-    });
-
-    res.status(result.created ? 201 : 200).json({
-      success: true,
-      message: "Dedicated Moniepoint account ready",
-      data: { account: serializeAccount(result.account), created: result.created },
-    });
-  } catch (error) {
-    console.error("Moniepoint account error:", error);
-    res.status(500).json({
-      success: false,
-      message: error instanceof Error ? error.message : "Could not create Moniepoint account",
-    });
-  }
+router.post("/account", authenticateToken, authStrictLimiter, async (_req: AuthRequest, res: Response) => {
+  res.status(410).json({
+    success: false,
+    message:
+      "Dedicated Moniepoint accounts are no longer issued. Fund your NGN or USD wallet with Paystack or Flutterwave.",
+  });
 });
 
-router.get("/account", authenticateToken, async (req: AuthRequest, res: Response) => {
-  try {
-    const existing = await getMoniepointAccount(req.user!.id);
-
-    if (!existing || existing.status !== "active") {
-      res.status(404).json({
-        success: false,
-        message: "No dedicated Moniepoint account yet. Create one with your BVN or NIN.",
-      });
-      return;
-    }
-
-    res.json({ success: true, data: { account: serializeAccount(existing) } });
-  } catch (error) {
-    console.error("Get Moniepoint account error:", error);
-    res.status(500).json({ success: false, message: "Something went wrong!" });
-  }
+router.get("/account", authenticateToken, async (_req: AuthRequest, res: Response) => {
+  res.status(410).json({
+    success: false,
+    message:
+      "Dedicated Moniepoint accounts are no longer issued. Fund your wallet with Paystack or Flutterwave.",
+  });
 });
 
 export default router;
