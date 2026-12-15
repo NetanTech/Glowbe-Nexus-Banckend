@@ -11,7 +11,6 @@ import {
   generateRefreshToken,
 } from "../utils/auth";
 import { PUBLIC_USER_FIELDS, type PublicUser } from "../types/user";
-import { generateSync } from "otplib";
 import {
   buildTotpSetup,
   consumeBackupCode,
@@ -167,50 +166,13 @@ router.post("/setup", authenticateToken, twoFaSetupLimiter, async (req: AuthRequ
     }
 
     const setup = await buildTotpSetup(user.email, secret);
-    const data: Record<string, unknown> = {
-      ...setup,
-      serverTime: new Date().toISOString(),
-    };
-    // Local/dev only: TOTP is tied to the server clock. If the PC clock is wrong,
-    // Google Authenticator (phone NTP) will never match. Surface the live code so
-    // engineers can finish enrollment without fighting Windows time settings.
-    if (process.env.NODE_ENV !== "production") {
-      data.devCode = generateSync({ secret });
-    }
     res.json({
       success: true,
       message: "Scan the QR code with your authenticator app, then confirm with a code.",
-      data,
+      data: setup,
     });
   } catch (error) {
     console.error("2FA setup error:", error);
-    res.status(500).json({ success: false, message: "Something went wrong!" });
-  }
-});
-
-/** Live TOTP for the pending secret. Non-production only. */
-router.get("/dev-code", authenticateToken, async (req: AuthRequest, res: Response) => {
-  if (process.env.NODE_ENV === "production") {
-    res.status(404).json({ success: false, message: "Not found" });
-    return;
-  }
-  try {
-    const user = await loadTwoFaUser(req.user!.id);
-    if (!user?.totp_pending_secret && !user?.totp_secret) {
-      res.status(400).json({ success: false, message: "Start 2FA setup first." });
-      return;
-    }
-    const encrypted = user.totp_pending_secret || user.totp_secret;
-    const secret = decryptSecret(encrypted!);
-    res.json({
-      success: true,
-      data: {
-        code: generateSync({ secret }),
-        serverTime: new Date().toISOString(),
-      },
-    });
-  } catch (error) {
-    console.error("2FA dev-code error:", error);
     res.status(500).json({ success: false, message: "Something went wrong!" });
   }
 });
@@ -241,27 +203,7 @@ router.post("/confirm", authenticateToken, twoFaVerifyLimiter, async (req: AuthR
     }
 
     if (!verifyTotpCode(secret, code)) {
-      const payload: Record<string, unknown> = {
-        success: false,
-        message: "That code is incorrect. Try again.",
-      };
-      // Local only: surface the code the server expects so clock skew is obvious.
-      if (process.env.NODE_ENV !== "production") {
-        try {
-          const expected = generateSync({ secret });
-          payload.data = {
-            serverTime: new Date().toISOString(),
-            expectedCode: expected,
-            hint: "If your authenticator shows a different code, your phone clock and this PC clock disagree.",
-          };
-          console.warn(
-            `[2fa] confirm mismatch user=${user.email} got=${code} expected=${expected} serverTime=${new Date().toISOString()}`
-          );
-        } catch (err) {
-          console.warn("[2fa] confirm mismatch; could not derive expected code", err);
-        }
-      }
-      res.status(400).json(payload);
+      res.status(400).json({ success: false, message: "That code is incorrect. Try again." });
       return;
     }
 
