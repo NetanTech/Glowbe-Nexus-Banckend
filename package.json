@@ -10,6 +10,7 @@
     "env:test": "ts-node src/scripts/testEnv.ts",
     "db:check": "ts-node src/scripts/checkDatabase.ts",
     "db:migrate": "ts-node src/scripts/migrate.ts",
+    "job:academy-expiry": "ts-node --transpile-only src/jobs/academyExpiry.ts",
     "test": "echo \"No tests configured\""
   },
   "keywords": [],

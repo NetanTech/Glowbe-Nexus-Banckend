@@ -4,6 +4,21 @@ import { query, queryOne } from "../config/database";
 import { authenticateToken, AuthRequest } from "../middleware/auth";
 import { authStrictLimiter } from "../middleware/rateLimit";
 import {
+  accessStatusToPurchaseStatus,
+  getCourse,
+  listActiveCourses,
+  ngnFromUsd,
+  parseVideoIds,
+  playlistFor,
+  unlockedCoursesFor,
+  usdNgnRate,
+  type AcademyCourseRow,
+  type CoursePurchaseRow,
+} from "../services/academyAccessService";
+import {
+  sendAcademyAccessRequestEmail,
+} from "../services/emailService";
+import {
   debitWallet,
   ensureUserWallets,
   getWallet,
@@ -12,59 +27,42 @@ import {
 
 const router = express.Router();
 
-type CourseRow = {
-  course_id: string;
-  title: string;
-  level: string;
-  description: string;
-  badge: string;
-  image_url: string | null;
-  price: string;
-  currency: "NGN" | "USD";
-  access_type: "lifetime" | "days";
-  access_days: number | null;
-  access_url: string;
-  link_label: string;
-  link_host: string;
-  active: boolean;
-  sort_order: number;
-};
+function frontendBase() {
+  return (process.env.FRONTEND_URL || "http://localhost:3000").replace(/\/+$/, "");
+}
 
-type PurchaseRow = {
-  purchase_id: string;
-  user_id: string;
-  category: string;
-  product_id: string;
-  title: string;
-  badge: string | null;
-  currency: "NGN" | "USD";
-  amount: string;
-  status: string;
-  reference: string;
-  access_url: string;
-  link_label: string;
-  link_host: string;
-  plan: string | null;
-  paid_with: string | null;
-  access_starts_at: string;
-  access_ends_at: string | null;
-  created_at: string;
-};
+function adminBase() {
+  return (
+    process.env.ADMIN_FRONTEND_URL ||
+    process.env.FRONTEND_ADMIN_URL ||
+    "http://localhost:3001"
+  ).replace(/\/+$/, "");
+}
 
-function serializeCourse(row: CourseRow) {
+function serializeCourse(row: AcademyCourseRow) {
+  const price = Number(row.price);
+  const currency = row.currency;
+  const priceUsd = currency === "USD" ? price : Math.round((price / usdNgnRate()) * 100) / 100;
+  const priceNgn = currency === "NGN" ? price : ngnFromUsd(price);
   return {
     id: row.course_id,
     title: row.title,
     level: row.level,
+    levelRank: row.level_rank,
     description: row.description,
     badge: row.badge,
     imageUrl: row.image_url,
-    price: Number(row.price),
-    currency: row.currency,
+    price,
+    priceUsd,
+    priceNgn,
+    renewalPrice: row.renewal_price != null ? Number(row.renewal_price) : null,
+    currency,
     accessType: row.access_type,
     accessDays: row.access_days,
-    linkLabel: row.link_label,
-    linkHost: row.link_host,
+    youtubePlaylistUrl: playlistFor(row),
+    videoIds: parseVideoIds(row.video_ids),
+    linkLabel: row.link_label || "YouTube playlist",
+    linkHost: row.link_host || "YouTube",
     plan:
       row.access_type === "lifetime"
         ? "Lifetime access"
@@ -76,13 +74,32 @@ function serializeCourse(row: CourseRow) {
   };
 }
 
-function serializePurchase(row: PurchaseRow) {
+function buyerFacingStatus(accessStatus: string | null, endsAt: string | null) {
+  if (accessStatus === "pending") return "waiting_for_access";
+  if (accessStatus === "granted") {
+    if (endsAt && new Date(endsAt).getTime() <= Date.now()) return "expired";
+    return "ready";
+  }
+  if (accessStatus === "expired" || accessStatus === "removed") return "expired";
+  return accessStatus || "waiting_for_access";
+}
+
+function serializePurchase(row: CoursePurchaseRow, unlocked?: AcademyCourseRow[]) {
   const ends = row.access_ends_at ? new Date(row.access_ends_at) : null;
   const now = Date.now();
   const expiringInDays =
     ends && ends.getTime() > now
       ? Math.ceil((ends.getTime() - now) / (24 * 60 * 60 * 1000))
       : undefined;
+
+  const courses =
+    unlocked?.map((c) => ({
+      id: c.course_id,
+      title: c.title,
+      playlistUrl:
+        row.access_status === "granted" ? playlistFor(c) : null,
+      status: buyerFacingStatus(row.access_status, row.access_ends_at),
+    })) ?? [];
 
   return {
     id: row.reference,
@@ -94,8 +111,11 @@ function serializePurchase(row: PurchaseRow) {
     currency: row.currency,
     amount: Number(row.amount),
     status: row.status,
+    accessStatus: row.access_status,
+    googleEmail: row.google_email,
+    isRenewal: Boolean(row.is_renewal),
     reference: row.reference,
-    accessUrl: row.access_url,
+    accessUrl: row.access_status === "granted" ? row.access_url : "",
     linkLabel: row.link_label,
     linkHost: row.link_host,
     plan: row.plan,
@@ -103,20 +123,33 @@ function serializePurchase(row: PurchaseRow) {
     purchasedAt: row.created_at,
     accessStartsAt: row.access_starts_at,
     accessEndsAt: row.access_ends_at,
+    grantedAt: row.granted_at,
+    removedAt: row.removed_at,
     expiringInDays,
+    buyerStatus: buyerFacingStatus(row.access_status, row.access_ends_at),
+    unlockedCourses: courses,
   };
 }
 
 function makeOrderRef() {
-  return `ORD-${Date.now().toString(36).toUpperCase()}${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
+  return `ORD-${Date.now().toString(36).toUpperCase()}${crypto
+    .randomBytes(2)
+    .toString("hex")
+    .toUpperCase()}`;
+}
+
+function normalizeGoogleEmail(raw: unknown) {
+  if (typeof raw !== "string") return "";
+  return raw.trim().toLowerCase();
 }
 
 router.get("/courses", async (_req: Request, res: Response) => {
   try {
-    const rows = await query<CourseRow>(
-      `select * from academy_courses where active = true order by sort_order asc, title asc`
-    );
-    res.json({ success: true, data: { courses: rows.map(serializeCourse) } });
+    const rows = await listActiveCourses();
+    res.json({
+      success: true,
+      data: { courses: rows.map(serializeCourse), usdNgnRate: usdNgnRate() },
+    });
   } catch (error) {
     console.error("List courses error:", error);
     res.status(500).json({ success: false, message: "Something went wrong!" });
@@ -125,17 +158,53 @@ router.get("/courses", async (_req: Request, res: Response) => {
 
 router.get("/courses/:courseId", async (req: Request, res: Response) => {
   try {
-    const row = await queryOne<CourseRow>(
-      `select * from academy_courses where course_id = $1 and active = true`,
-      [req.params.courseId]
-    );
+    const courseId = String(req.params.courseId || "");
+    const row = await getCourse(courseId);
     if (!row) {
       res.status(404).json({ success: false, message: "Course not found" });
       return;
     }
-    res.json({ success: true, data: { course: serializeCourse(row) } });
+    const unlocked = await unlockedCoursesFor(row);
+    res.json({
+      success: true,
+      data: {
+        course: serializeCourse(row),
+        unlocks: unlocked.map((c) => ({ id: c.course_id, title: c.title })),
+        usdNgnRate: usdNgnRate(),
+      },
+    });
   } catch (error) {
     console.error("Get course error:", error);
+    res.status(500).json({ success: false, message: "Something went wrong!" });
+  }
+});
+
+router.get("/previews", async (_req: Request, res: Response) => {
+  try {
+    const rows = await query<{
+      preview_id: string;
+      title: string;
+      youtube_video_id: string;
+      sort_order: number;
+    }>(
+      `select preview_id, title, youtube_video_id, sort_order
+       from academy_preview_videos
+       where active = true
+       order by sort_order asc, created_at asc`
+    );
+    res.json({
+      success: true,
+      data: {
+        previews: rows.map((r) => ({
+          id: r.preview_id,
+          title: r.title,
+          youtubeVideoId: r.youtube_video_id,
+          embedUrl: `https://www.youtube.com/embed/${r.youtube_video_id}`,
+        })),
+      },
+    });
+  } catch (error) {
+    console.error("List previews error:", error);
     res.status(500).json({ success: false, message: "Something went wrong!" });
   }
 });
@@ -146,47 +215,65 @@ router.post(
   authStrictLimiter,
   async (req: AuthRequest, res: Response) => {
     try {
-      const course = await queryOne<CourseRow>(
-        `select * from academy_courses where course_id = $1 and active = true`,
-        [req.params.courseId]
-      );
+      const course = await getCourse(String(req.params.courseId || ""));
       if (!course) {
         res.status(404).json({ success: false, message: "Course not found" });
         return;
       }
 
-      await ensureUserWallets(req.user!.id);
-
-      const active = await queryOne<{ purchase_id: string }>(
-        `select purchase_id from purchases
-         where user_id = $1
-           and category = 'Courses'
-           and product_id = $2
-           and status = 'Active'
-           and (access_ends_at is null or access_ends_at > now())
-         limit 1`,
-        [req.user!.id, course.course_id]
-      );
-      if (active) {
+      const googleEmail = normalizeGoogleEmail(req.body?.googleEmail);
+      if (!googleEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(googleEmail)) {
         res.status(400).json({
           success: false,
-          message: "You already have active access to this course.",
+          message: "Enter the Google account email you use for YouTube",
+          field: "googleEmail",
         });
         return;
       }
 
+      const isRenewal = Boolean(req.body?.isRenewal);
+      await ensureUserWallets(req.user!.id);
+
+      if (!isRenewal) {
+        const active = await queryOne<{ purchase_id: string }>(
+          `select purchase_id from purchases
+           where user_id = $1
+             and category = 'Courses'
+             and product_id = $2
+             and access_status in ('pending', 'granted')
+             and (access_ends_at is null or access_ends_at > now())
+           limit 1`,
+          [req.user!.id, course.course_id]
+        );
+        if (active) {
+          res.status(400).json({
+            success: false,
+            message: "You already have active or pending access to this course.",
+          });
+          return;
+        }
+      }
+
       const wallet = await getWallet(req.user!.id, course.currency);
       const available = wallet ? Number(wallet.available) : 0;
-      const price = Number(course.price);
+      const price =
+        isRenewal && course.renewal_price != null
+          ? Number(course.renewal_price)
+          : Number(course.price);
+
+      if (!(price > 0)) {
+        res.status(400).json({
+          success: false,
+          message: "This course price is not available yet. Contact support.",
+        });
+        return;
+      }
+
       if (available < price) {
         res.status(400).json({
           success: false,
           message: `Insufficient ${course.currency} wallet balance. Fund your ${course.currency} wallet to buy this course.`,
-          data: {
-            required: price,
-            available,
-            currency: course.currency,
-          },
+          data: { required: price, available, currency: course.currency },
         });
         return;
       }
@@ -204,8 +291,12 @@ router.post(
           amount: price,
           reference,
           provider: "wallet",
-          description: `Academy: ${course.title}`,
-          metadata: { course_id: course.course_id, category: "Courses" },
+          description: `Academy: ${course.title}${isRenewal ? " (renewal)" : ""}`,
+          metadata: {
+            course_id: course.course_id,
+            category: "Courses",
+            is_renewal: isRenewal,
+          },
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : "Could not debit wallet";
@@ -213,20 +304,21 @@ router.post(
         return;
       }
 
+      const unlocked = await unlockedCoursesFor(course);
       const plan =
         course.access_type === "lifetime"
           ? "Lifetime access"
           : `${course.access_days}-day access`;
 
-      const purchase = await queryOne<PurchaseRow>(
+      const purchase = await queryOne<CoursePurchaseRow>(
         `insert into purchases (
            user_id, category, product_id, title, badge, currency, amount, status,
            reference, access_url, link_label, link_host, plan, paid_with,
-           access_ends_at, metadata
+           access_ends_at, google_email, access_status, is_renewal, metadata
          ) values (
-           $1, 'Courses', $2, $3, $4, $5, $6, 'Active',
-           $7, $8, $9, $10, $11, $12,
-           $13, $14::jsonb
+           $1, 'Courses', $2, $3, $4, $5, $6, $7,
+           $8, $9, $10, $11, $12, $13,
+           $14, $15, 'pending', $16, $17::jsonb
          )
          returning *`,
         [
@@ -236,24 +328,42 @@ router.post(
           course.badge,
           course.currency,
           price,
+          accessStatusToPurchaseStatus("pending"),
           reference,
-          course.access_url,
-          course.link_label,
-          course.link_host,
+          "",
+          "YouTube playlist",
+          "YouTube",
           plan,
           `${course.currency} wallet`,
           accessEndsAt,
-          JSON.stringify({ course_id: course.course_id }),
+          googleEmail,
+          isRenewal,
+          JSON.stringify({
+            course_id: course.course_id,
+            unlocked_course_ids: unlocked.map((c) => c.course_id),
+            wallet_tx_id: reference,
+          }),
         ]
       );
+
+      void sendAcademyAccessRequestEmail({
+        buyerName: req.user!.name || "Buyer",
+        buyerEmail: req.user!.email,
+        googleEmail,
+        courseTitle: course.title,
+        unlockedTitles: unlocked.map((c) => c.title),
+        reference,
+        adminUrl: `${adminBase()}/academy?tab=access`,
+      }).catch((err) => console.error("Academy SMM email failed:", err));
 
       const wallets = await ensureUserWallets(req.user!.id);
 
       res.status(201).json({
         success: true,
-        message: "Course purchased successfully",
+        message:
+          "Payment received. Your course access is pending. We will email you when it is ready.",
         data: {
-          purchase: serializePurchase(purchase!),
+          purchase: serializePurchase(purchase!, unlocked),
           wallets: wallets.map(serializeWallet),
         },
       });
@@ -266,36 +376,73 @@ router.post(
 
 router.get("/purchases", authenticateToken, async (req: AuthRequest, res: Response) => {
   try {
-    const rows = await query<PurchaseRow>(
-      `select * from purchases
-       where user_id = $1
-       order by created_at desc`,
-      [req.user!.id]
-    );
-
-    // Mark expired courses
     await query(
       `update purchases
-       set status = 'Expired', updated_at = now()
+       set access_status = 'expired', status = 'Expired', updated_at = now()
        where user_id = $1
          and category = 'Courses'
-         and status = 'Active'
+         and access_status = 'granted'
          and access_ends_at is not null
          and access_ends_at <= now()`,
       [req.user!.id]
     );
 
-    const fresh = await query<PurchaseRow>(
+    const rows = await query<CoursePurchaseRow>(
       `select * from purchases where user_id = $1 order by created_at desc`,
       [req.user!.id]
     );
 
-    res.json({
-      success: true,
-      data: { purchases: (fresh.length ? fresh : rows).map(serializePurchase) },
-    });
+    const courses = await listActiveCourses();
+    const serialized = [];
+    for (const row of rows) {
+      if (row.category !== "Courses") {
+        serialized.push(serializePurchase(row));
+        continue;
+      }
+      const bought = courses.find((c) => c.course_id === row.product_id);
+      const unlocked = bought ? await unlockedCoursesFor(bought) : [];
+      serialized.push(serializePurchase(row, unlocked));
+    }
+
+    res.json({ success: true, data: { purchases: serialized } });
   } catch (error) {
     console.error("List purchases error:", error);
+    res.status(500).json({ success: false, message: "Something went wrong!" });
+  }
+});
+
+/** Buyer-facing My courses view (courses only, with unlock + status). */
+router.get("/my-courses", authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    await query(
+      `update purchases
+       set access_status = 'expired', status = 'Expired', updated_at = now()
+       where user_id = $1
+         and category = 'Courses'
+         and access_status = 'granted'
+         and access_ends_at is not null
+         and access_ends_at <= now()`,
+      [req.user!.id]
+    );
+
+    const rows = await query<CoursePurchaseRow>(
+      `select * from purchases
+       where user_id = $1 and category = 'Courses'
+       order by created_at desc`,
+      [req.user!.id]
+    );
+
+    const courses = await listActiveCourses();
+    const items = [];
+    for (const row of rows) {
+      const bought = courses.find((c) => c.course_id === row.product_id);
+      const unlocked = bought ? await unlockedCoursesFor(bought) : [];
+      items.push(serializePurchase(row, unlocked));
+    }
+
+    res.json({ success: true, data: { courses: items } });
+  } catch (error) {
+    console.error("My courses error:", error);
     res.status(500).json({ success: false, message: "Something went wrong!" });
   }
 });

@@ -18,6 +18,13 @@ import { authLimiter, authStrictLimiter } from "../middleware/rateLimit";
 import { emailService } from "../services/emailService";
 import { PUBLIC_USER_FIELDS, type PublicUser } from "../types/user";
 import { ensureUserWallets } from "../services/walletService";
+import { googleAuth, isGoogleAuthConfigured } from "../config/google";
+import {
+  createGoogleOAuthState,
+  exchangeGoogleCode,
+  googleAuthorizeUrl,
+  parseGoogleOAuthState,
+} from "../services/googleAuthService";
 import crypto from "crypto";
 
 const router = express.Router();
@@ -232,9 +239,10 @@ router.post("/register", async (req: Request, res: Response) => {
 // ============================================================
 router.post("/login", async (req: Request, res: Response) => {
   try {
-    const { email: rawEmail, password } = req.body;
+    const { email: rawEmail, password, audience: rawAudience } = req.body;
     const email =
       typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+    const audience = rawAudience === "admin" ? "admin" : "user";
 
     if (!email || !password) {
       res.status(400).json({
@@ -263,6 +271,14 @@ router.post("/login", async (req: Request, res: Response) => {
       res.status(401).json({
         success: false,
         message: "Invalid email or password",
+      });
+      return;
+    }
+
+    if (audience === "admin" && user.role !== "admin") {
+      res.status(403).json({
+        success: false,
+        message: "Staff access only",
       });
       return;
     }
@@ -785,6 +801,167 @@ router.post("/refresh", async (req: Request, res: Response) => {
   } catch {
     res.status(401).json({ success: false, message: "Invalid refresh token" });
   }
+});
+
+// ============================================================
+// GOOGLE OAUTH
+// ============================================================
+function frontendBaseUrl() {
+  return (process.env.FRONTEND_URL || "http://localhost:3000").replace(/\/+$/, "");
+}
+
+function adminFrontendBaseUrl() {
+  return (
+    process.env.ADMIN_FRONTEND_URL ||
+    process.env.FRONTEND_ADMIN_URL ||
+    "http://localhost:3001"
+  ).replace(/\/+$/, "");
+}
+
+function oauthFrontBase(audience: "user" | "admin") {
+  return audience === "admin" ? adminFrontendBaseUrl() : frontendBaseUrl();
+}
+
+router.get("/google", authLimiter, (req: Request, res: Response) => {
+  const audience = req.query.audience === "admin" ? "admin" : "user";
+  const front = oauthFrontBase(audience);
+  try {
+    if (!isGoogleAuthConfigured()) {
+      res.status(503).json({
+        success: false,
+        message: "Google sign-in is not configured yet",
+      });
+      return;
+    }
+    const next =
+      typeof req.query.next === "string" && req.query.next.startsWith("/")
+        ? req.query.next
+        : "/dashboard";
+    const state = createGoogleOAuthState(next, audience);
+    res.redirect(googleAuthorizeUrl(state));
+  } catch (error) {
+    console.error("Google OAuth start error:", error);
+    res.redirect(`${front}/login?error=${encodeURIComponent("Could not start Google sign-in")}`);
+  }
+});
+
+router.get("/google/callback", authLimiter, async (req: Request, res: Response) => {
+  const stateRawEarly = typeof req.query.state === "string" ? req.query.state : "";
+  const stateEarly = parseGoogleOAuthState(stateRawEarly);
+  const audience = stateEarly?.aud === "admin" ? "admin" : "user";
+  const front = oauthFrontBase(audience);
+  try {
+    const errorParam = typeof req.query.error === "string" ? req.query.error : "";
+    if (errorParam) {
+      res.redirect(`${front}/login?error=${encodeURIComponent("Google sign-in was cancelled")}`);
+      return;
+    }
+
+    const code = typeof req.query.code === "string" ? req.query.code : "";
+    const state = stateEarly;
+    if (!code || !state) {
+      res.redirect(`${front}/login?error=${encodeURIComponent("Invalid Google sign-in response")}`);
+      return;
+    }
+
+    const profile = await exchangeGoogleCode(code);
+    if (!profile.email_verified) {
+      res.redirect(`${front}/login?error=${encodeURIComponent("Verify your Google email, then try again")}`);
+      return;
+    }
+
+    let user = await queryOne<AuthUser>(
+      `select ${PUBLIC_USER_FIELDS}, password, token_version
+       from users where google_id = $1 or email = $2
+       order by case when google_id = $1 then 0 else 1 end
+       limit 1`,
+      [profile.sub, profile.email]
+    );
+
+    if (!user) {
+      if (audience === "admin") {
+        res.redirect(
+          `${front}/login?error=${encodeURIComponent("Staff access only. Ask a Super Admin to invite you.")}`
+        );
+        return;
+      }
+      user = await queryOne<AuthUser>(
+        `insert into users (
+           name, email, password, role, email_verified, account_status, google_id, profile_picture
+         ) values ($1, $2, null, 'user', true, 'active', $3, $4)
+         returning ${PUBLIC_USER_FIELDS}, password, token_version`,
+        [profile.name, profile.email, profile.sub, profile.picture]
+      );
+    } else {
+      if (user.account_status === "suspended" || user.account_status === "banned") {
+        res.redirect(`${front}/login?error=${encodeURIComponent("Account is not allowed to sign in")}`);
+        return;
+      }
+
+      user = await queryOne<AuthUser>(
+        `update users set
+           google_id = coalesce(google_id, $1),
+           email_verified = true,
+           account_status = case when account_status = 'pending' then 'active' else account_status end,
+           profile_picture = coalesce(profile_picture, $2),
+           name = case when name is null or name = '' then $3 else name end,
+           updated_at = now()
+         where user_id = $4
+         returning ${PUBLIC_USER_FIELDS}, password, token_version`,
+        [profile.sub, profile.picture, profile.name, user.user_id]
+      );
+    }
+
+    if (!user) {
+      res.redirect(`${front}/login?error=${encodeURIComponent("Could not create your account")}`);
+      return;
+    }
+
+    if (audience === "admin" && user.role !== "admin") {
+      res.redirect(
+        `${front}/login?error=${encodeURIComponent("Staff access only. This Google account is not an admin.")}`
+      );
+      return;
+    }
+
+    await ensureUserWallets(user.user_id);
+
+    const tokenVersion = user.token_version || 0;
+    if (user.totp_enabled) {
+      const pre2faToken = generatePre2faToken(user.user_id, user.email, tokenVersion);
+      const params = new URLSearchParams({
+        google2fa: "1",
+        pre2faToken,
+        email: user.email,
+      });
+      res.redirect(`${front}/login?${params.toString()}`);
+      return;
+    }
+
+    const accessToken = generateAccessToken(user.user_id, user.email, tokenVersion);
+    const refreshToken = generateRefreshToken(user.user_id, tokenVersion);
+    const params = new URLSearchParams({
+      accessToken,
+      refreshToken,
+      next: state.next || "/dashboard",
+    });
+    res.redirect(`${front}/auth/google/callback?${params.toString()}`);
+  } catch (error) {
+    console.error("Google OAuth callback error:", error);
+    const message = error instanceof Error ? error.message : "Google sign-in failed";
+    res.redirect(`${front}/login?error=${encodeURIComponent(message)}`);
+  }
+});
+
+router.get("/google/status", (_req: Request, res: Response) => {
+  res.json({
+    success: true,
+    data: {
+      configured: isGoogleAuthConfigured(),
+      clientId: googleAuth.clientId || null,
+      redirectUri: googleAuth.redirectUri,
+    },
+  });
 });
 
 // ============================================================

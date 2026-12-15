@@ -24,6 +24,18 @@ const USER_SELECT = `
   token_version
 `;
 
+export const requireAdmin = (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction
+): void => {
+  if (!req.user || req.user.role !== "admin") {
+    res.status(403).json({ success: false, message: "Staff access only" });
+    return;
+  }
+  next();
+};
+
 export const authenticateToken = async (
   req: AuthRequest,
   res: Response,
