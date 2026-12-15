@@ -36,3 +36,27 @@ export const authStrictLimiter = rateLimit({
     message: "Too many attempts. Please try again later.",
   },
 });
+
+/** TOTP code checks (confirm / login verify). Separate from setup QR fetches. */
+export const twoFaVerifyLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many 2FA attempts. Wait a few minutes, then try again.",
+  },
+});
+
+/** Starting authenticator setup (QR). Safe to call a few times while UI remounts. */
+export const twoFaSetupLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 40,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many 2FA setup requests. Please try again later.",
+  },
+});

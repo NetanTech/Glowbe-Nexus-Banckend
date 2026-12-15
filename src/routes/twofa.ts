@@ -5,12 +5,13 @@ import {
   authenticateToken,
   AuthRequest,
 } from "../middleware/auth";
-import { authStrictLimiter } from "../middleware/rateLimit";
+import { twoFaSetupLimiter, twoFaVerifyLimiter } from "../middleware/rateLimit";
 import {
   generateAccessToken,
   generateRefreshToken,
 } from "../utils/auth";
 import { PUBLIC_USER_FIELDS, type PublicUser } from "../types/user";
+import { generateSync } from "otplib";
 import {
   buildTotpSetup,
   consumeBackupCode,
@@ -26,8 +27,6 @@ import {
 
 const router = express.Router();
 
-router.use(authStrictLimiter);
-
 type TwoFaUser = {
   user_id: string;
   email: string;
@@ -40,7 +39,9 @@ type TwoFaUser = {
 };
 
 function normalizeCode(raw: unknown) {
-  return typeof raw === "string" ? raw.trim() : "";
+  if (typeof raw !== "string") return "";
+  // TOTP is digits only; backup codes keep letters (handled by callers that accept either).
+  return raw.trim().replace(/\s+/g, "");
 }
 
 async function loadTwoFaUser(userId: string) {
@@ -99,7 +100,7 @@ router.get("/status", authenticateToken, async (req: AuthRequest, res: Response)
 // ------------------------------------------------------------
 // Start setup (returns QR + manual key)
 // ------------------------------------------------------------
-router.post("/setup", authenticateToken, async (req: AuthRequest, res: Response) => {
+router.post("/setup", authenticateToken, twoFaSetupLimiter, async (req: AuthRequest, res: Response) => {
   try {
     const user = await loadTwoFaUser(req.user!.id);
     if (!user) {
@@ -115,17 +116,71 @@ router.post("/setup", authenticateToken, async (req: AuthRequest, res: Response)
       return;
     }
 
-    const secret = createTotpSecret();
-    await query(
-      `update users set totp_pending_secret = $1, updated_at = now() where user_id = $2`,
-      [encryptSecret(secret), user.user_id]
-    );
+    // Reuse an in-progress secret so React Strict Mode / double mounts don't
+    // rotate the key after the user already scanned the first QR.
+    const forceNew = req.body?.rotate === true || req.query?.rotate === "1";
+    let secret: string | null = null;
+
+    if (!forceNew && user.totp_pending_secret) {
+      try {
+        secret = decryptSecret(user.totp_pending_secret);
+      } catch {
+        secret = null;
+      }
+    }
+
+    if (!secret) {
+      const nextSecret = createTotpSecret();
+      const encrypted = encryptSecret(nextSecret);
+
+      if (forceNew) {
+        await query(
+          `update users set totp_pending_secret = $1, updated_at = now() where user_id = $2`,
+          [encrypted, user.user_id]
+        );
+        secret = nextSecret;
+      } else {
+        // Atomic: only the first concurrent setup wins; others reload the winner.
+        const inserted = await query<{ user_id: string }>(
+          `update users
+           set totp_pending_secret = $1, updated_at = now()
+           where user_id = $2 and totp_pending_secret is null
+           returning user_id`,
+          [encrypted, user.user_id]
+        );
+        if (inserted.length > 0) {
+          secret = nextSecret;
+        } else {
+          const again = await loadTwoFaUser(user.user_id);
+          if (!again?.totp_pending_secret) {
+            res.status(500).json({ success: false, message: "Could not start 2FA setup" });
+            return;
+          }
+          try {
+            secret = decryptSecret(again.totp_pending_secret);
+          } catch {
+            res.status(500).json({ success: false, message: "Could not start 2FA setup" });
+            return;
+          }
+        }
+      }
+    }
 
     const setup = await buildTotpSetup(user.email, secret);
+    const data: Record<string, unknown> = {
+      ...setup,
+      serverTime: new Date().toISOString(),
+    };
+    // Local/dev only: TOTP is tied to the server clock. If the PC clock is wrong,
+    // Google Authenticator (phone NTP) will never match. Surface the live code so
+    // engineers can finish enrollment without fighting Windows time settings.
+    if (process.env.NODE_ENV !== "production") {
+      data.devCode = generateSync({ secret });
+    }
     res.json({
       success: true,
       message: "Scan the QR code with your authenticator app, then confirm with a code.",
-      data: setup,
+      data,
     });
   } catch (error) {
     console.error("2FA setup error:", error);
@@ -133,10 +188,37 @@ router.post("/setup", authenticateToken, async (req: AuthRequest, res: Response)
   }
 });
 
+/** Live TOTP for the pending secret. Non-production only. */
+router.get("/dev-code", authenticateToken, async (req: AuthRequest, res: Response) => {
+  if (process.env.NODE_ENV === "production") {
+    res.status(404).json({ success: false, message: "Not found" });
+    return;
+  }
+  try {
+    const user = await loadTwoFaUser(req.user!.id);
+    if (!user?.totp_pending_secret && !user?.totp_secret) {
+      res.status(400).json({ success: false, message: "Start 2FA setup first." });
+      return;
+    }
+    const encrypted = user.totp_pending_secret || user.totp_secret;
+    const secret = decryptSecret(encrypted!);
+    res.json({
+      success: true,
+      data: {
+        code: generateSync({ secret }),
+        serverTime: new Date().toISOString(),
+      },
+    });
+  } catch (error) {
+    console.error("2FA dev-code error:", error);
+    res.status(500).json({ success: false, message: "Something went wrong!" });
+  }
+});
+
 // ------------------------------------------------------------
 // Confirm setup + issue backup codes (shown once)
 // ------------------------------------------------------------
-router.post("/confirm", authenticateToken, async (req: AuthRequest, res: Response) => {
+router.post("/confirm", authenticateToken, twoFaVerifyLimiter, async (req: AuthRequest, res: Response) => {
   try {
     const code = normalizeCode(req.body?.code);
     if (!/^\d{6}$/.test(code)) {
@@ -159,7 +241,27 @@ router.post("/confirm", authenticateToken, async (req: AuthRequest, res: Respons
     }
 
     if (!verifyTotpCode(secret, code)) {
-      res.status(400).json({ success: false, message: "That code is incorrect. Try again." });
+      const payload: Record<string, unknown> = {
+        success: false,
+        message: "That code is incorrect. Try again.",
+      };
+      // Local only: surface the code the server expects so clock skew is obvious.
+      if (process.env.NODE_ENV !== "production") {
+        try {
+          const expected = generateSync({ secret });
+          payload.data = {
+            serverTime: new Date().toISOString(),
+            expectedCode: expected,
+            hint: "If your authenticator shows a different code, your phone clock and this PC clock disagree.",
+          };
+          console.warn(
+            `[2fa] confirm mismatch user=${user.email} got=${code} expected=${expected} serverTime=${new Date().toISOString()}`
+          );
+        } catch (err) {
+          console.warn("[2fa] confirm mismatch; could not derive expected code", err);
+        }
+      }
+      res.status(400).json(payload);
       return;
     }
 
@@ -195,7 +297,7 @@ router.post("/confirm", authenticateToken, async (req: AuthRequest, res: Respons
 // ------------------------------------------------------------
 // Verify for sensitive actions (withdrawals, payouts)
 // ------------------------------------------------------------
-router.post("/verify", authenticateToken, async (req: AuthRequest, res: Response) => {
+router.post("/verify", authenticateToken, twoFaVerifyLimiter, async (req: AuthRequest, res: Response) => {
   try {
     const code = normalizeCode(req.body?.code);
     if (!code) {
@@ -244,7 +346,7 @@ router.post("/verify", authenticateToken, async (req: AuthRequest, res: Response
 // ------------------------------------------------------------
 // Disable (requires current code)
 // ------------------------------------------------------------
-router.post("/disable", authenticateToken, async (req: AuthRequest, res: Response) => {
+router.post("/disable", authenticateToken, twoFaVerifyLimiter, async (req: AuthRequest, res: Response) => {
   try {
     const code = normalizeCode(req.body?.code);
     if (!code) {
@@ -286,7 +388,11 @@ router.post("/disable", authenticateToken, async (req: AuthRequest, res: Respons
 // ------------------------------------------------------------
 // Regenerate backup codes (invalidates old ones)
 // ------------------------------------------------------------
-router.post("/backup-codes/regenerate", authenticateToken, async (req: AuthRequest, res: Response) => {
+router.post(
+  "/backup-codes/regenerate",
+  authenticateToken,
+  twoFaVerifyLimiter,
+  async (req: AuthRequest, res: Response) => {
   try {
     const code = normalizeCode(req.body?.code);
     if (!code) {
@@ -331,12 +437,13 @@ router.post("/backup-codes/regenerate", authenticateToken, async (req: AuthReque
     console.error("2FA backup regenerate error:", error);
     res.status(500).json({ success: false, message: "Something went wrong!" });
   }
-});
+  }
+);
 
 // ------------------------------------------------------------
 // Complete login after password (pre2fa token)
 // ------------------------------------------------------------
-router.post("/verify-login", authenticatePre2fa, async (req: AuthRequest, res: Response) => {
+router.post("/verify-login", authenticatePre2fa, twoFaVerifyLimiter, async (req: AuthRequest, res: Response) => {
   try {
     const code = normalizeCode(req.body?.code);
     if (!code) {

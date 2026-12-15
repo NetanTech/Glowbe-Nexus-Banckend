@@ -54,10 +54,11 @@ export async function buildTotpSetup(email: string, secret: string) {
 }
 
 export function verifyTotpCode(secret: string, token: string): boolean {
-  const cleaned = token.replace(/\s+/g, "");
+  const cleaned = token.replace(/\D/g, "");
   if (!/^\d{6}$/.test(cleaned)) return false;
   try {
-    const result = verifySync({ secret, token: cleaned });
+    // otplib epochTolerance is in seconds (not steps). ±90s ≈ ±3 periods.
+    const result = verifySync({ secret, token: cleaned, epochTolerance: 90 });
     return Boolean(result.valid);
   } catch {
     return false;
