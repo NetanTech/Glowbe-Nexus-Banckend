@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 import { queryOne } from "../config/database";
 import { getJwtSecret } from "../config/jwt";
+import { assertSessionActive, touchSession } from "../services/sessionService";
 
 export interface AuthRequest extends Request {
   user?: {
@@ -12,6 +13,7 @@ export interface AuthRequest extends Request {
     account_status: "active" | "suspended" | "banned" | "pending";
     email_verified: boolean;
   };
+  sessionId?: string;
 }
 
 const USER_SELECT = `
@@ -57,6 +59,7 @@ export const authenticateToken = async (
       email: string;
       type?: string;
       tv?: number;
+      sid?: string;
     };
 
     if (decoded.type && decoded.type !== "access") {
@@ -86,6 +89,16 @@ export const authenticateToken = async (
     if ((decoded.tv || 0) !== (user.token_version || 0)) {
       res.status(401).json({ success: false, message: "Session expired. Please sign in again." });
       return;
+    }
+
+    if (decoded.sid) {
+      const active = await assertSessionActive(decoded.sid, user.user_id);
+      if (!active) {
+        res.status(401).json({ success: false, message: "This session was signed out." });
+        return;
+      }
+      req.sessionId = decoded.sid;
+      void touchSession(decoded.sid);
     }
 
     if (user.account_status === "suspended" || user.account_status === "banned") {

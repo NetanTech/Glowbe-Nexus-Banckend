@@ -4,7 +4,6 @@ import {
   hashPassword,
   comparePassword,
   generateAccessToken,
-  generateRefreshToken,
   generateTemporaryToken,
   generatePre2faToken,
   generateSecureOTP,
@@ -18,6 +17,16 @@ import { authLimiter, authStrictLimiter } from "../middleware/rateLimit";
 import { emailService } from "../services/emailService";
 import { PUBLIC_USER_FIELDS, type PublicUser } from "../types/user";
 import { ensureUserWallets } from "../services/walletService";
+import {
+  assertSessionActive,
+  isPhone,
+  listActiveSessions,
+  openSession,
+  revokeAllSessions,
+  revokeOtherSessions,
+  revokeSession,
+  touchSession,
+} from "../services/sessionService";
 import { googleAuth, isGoogleAuthConfigured } from "../config/google";
 import {
   createGoogleOAuthState,
@@ -337,16 +346,20 @@ router.post("/login", async (req: Request, res: Response) => {
       return;
     }
 
-    const accessToken = generateAccessToken(user.user_id, user.email, tokenVersion);
-    const refreshToken = generateRefreshToken(user.user_id, tokenVersion);
+    const tokens = await openSession({
+      req,
+      userId: user.user_id,
+      email: user.email,
+      tokenVersion,
+    });
 
     res.json({
       success: true,
       message: "Logged in successfully",
       data: {
         user: safeUser,
-        accessToken,
-        refreshToken,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
       },
     });
   } catch (error) {
@@ -420,16 +433,20 @@ router.post("/verify-email", async (req: Request, res: Response) => {
     }
 
     const tokenVersion = user.token_version || 0;
-    const accessToken = generateAccessToken(user.user_id, user.email, tokenVersion);
-    const refreshToken = generateRefreshToken(user.user_id, tokenVersion);
+    const tokens = await openSession({
+      req,
+      userId: user.user_id,
+      email: user.email,
+      tokenVersion,
+    });
 
     res.json({
       success: true,
       message: "Email verified successfully",
       data: {
         user: updated,
-        accessToken,
-        refreshToken,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
       },
     });
   } catch (error) {
@@ -674,6 +691,8 @@ router.post("/reset-password", async (req: Request, res: Response) => {
       [hashedPassword, check.tokenVersion + 1, check.userId]
     );
 
+    await revokeAllSessions(check.userId);
+
     emailService.sendPasswordChangedEmail(email).catch((error) => console.error("Password changed email failed:", error));
 
     res.json({
@@ -729,16 +748,22 @@ router.post("/change-password", authenticateToken, async (req: AuthRequest, res:
       `update users set password = $1, token_version = $2, updated_at = now() where user_id = $3`,
       [await hashPassword(newPassword), nextVersion, user.user_id]
     );
+    await revokeAllSessions(user.user_id);
 
     emailService.sendPasswordChangedEmail(user.email).catch((error) => console.error("Password changed email failed:", error));
 
-    // Other sessions are signed out by the version bump; this device gets fresh tokens.
+    const tokens = await openSession({
+      req,
+      userId: user.user_id,
+      email: user.email,
+      tokenVersion: nextVersion,
+    });
     res.json({
       success: true,
       message: "Password updated",
       data: {
-        accessToken: generateAccessToken(user.user_id, user.email, nextVersion),
-        refreshToken: generateRefreshToken(user.user_id, nextVersion),
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
       },
     });
   } catch (error) {
@@ -762,6 +787,7 @@ router.post("/refresh", async (req: Request, res: Response) => {
       userId: string;
       type?: string;
       tv?: number;
+      sid?: string;
     };
 
     if (decoded.type !== "refresh") {
@@ -788,10 +814,20 @@ router.post("/refresh", async (req: Request, res: Response) => {
       return;
     }
 
+    if (decoded.sid) {
+      const active = await assertSessionActive(decoded.sid, user.user_id);
+      if (!active) {
+        res.status(401).json({ success: false, message: "This session was signed out" });
+        return;
+      }
+      await touchSession(decoded.sid);
+    }
+
     const accessToken = generateAccessToken(
       user.user_id,
       user.email,
-      user.token_version || 0
+      user.token_version || 0,
+      decoded.sid
     );
 
     res.json({
@@ -938,11 +974,15 @@ router.get("/google/callback", authLimiter, async (req: Request, res: Response) 
       return;
     }
 
-    const accessToken = generateAccessToken(user.user_id, user.email, tokenVersion);
-    const refreshToken = generateRefreshToken(user.user_id, tokenVersion);
+    const tokens = await openSession({
+      req,
+      userId: user.user_id,
+      email: user.email,
+      tokenVersion,
+    });
     const params = new URLSearchParams({
-      accessToken,
-      refreshToken,
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
       next: state.next || "/dashboard",
     });
     res.redirect(`${front}/auth/google/callback?${params.toString()}`);
@@ -962,6 +1002,69 @@ router.get("/google/status", (_req: Request, res: Response) => {
       redirectUri: googleAuth.redirectUri,
     },
   });
+});
+
+function seenLabel(value: string | Date) {
+  const then = new Date(value).getTime();
+  const mins = Math.max(0, Math.round((Date.now() - then) / 60000));
+  if (mins < 2) return "Active now";
+  if (mins < 60) return `${mins} min ago`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"} ago`;
+  const days = Math.round(hours / 24);
+  return `${days} day${days === 1 ? "" : "s"} ago`;
+}
+
+router.get("/sessions", authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const rows = await listActiveSessions(req.user!.id);
+    res.json({
+      success: true,
+      data: {
+        sessions: rows.map((row) => ({
+          id: row.session_id,
+          device: row.device_label,
+          ip: row.ip || "Unknown IP",
+          seen: seenLabel(row.last_seen_at),
+          current: Boolean(req.sessionId && row.session_id === req.sessionId),
+          phone: isPhone(row.user_agent),
+          createdAt: row.created_at,
+        })),
+      },
+    });
+  } catch (error) {
+    console.error("List sessions error:", error);
+    res.status(500).json({ success: false, message: "Could not load sessions" });
+  }
+});
+
+router.post("/sessions/revoke-others", authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    await revokeOtherSessions(req.user!.id, req.sessionId);
+    res.json({ success: true, message: "Signed out of other sessions" });
+  } catch (error) {
+    console.error("Revoke other sessions error:", error);
+    res.status(500).json({ success: false, message: "Could not sign out other sessions" });
+  }
+});
+
+router.delete("/sessions/:sessionId", authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const sessionId = String(req.params.sessionId || "");
+    if (req.sessionId && sessionId === req.sessionId) {
+      res.status(400).json({ success: false, message: "Use sign out to end this device." });
+      return;
+    }
+    const ok = await revokeSession(req.user!.id, sessionId);
+    if (!ok) {
+      res.status(404).json({ success: false, message: "Session not found" });
+      return;
+    }
+    res.json({ success: true, message: "Session signed out" });
+  } catch (error) {
+    console.error("Revoke session error:", error);
+    res.status(500).json({ success: false, message: "Could not sign out that session" });
+  }
 });
 
 // ============================================================

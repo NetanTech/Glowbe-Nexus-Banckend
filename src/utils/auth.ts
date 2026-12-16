@@ -23,7 +23,8 @@ export const comparePassword = async (
 export const generateAccessToken = (
   userId: string,
   email: string,
-  tokenVersion: number = 0
+  tokenVersion: number = 0,
+  sessionId?: string
 ): string => {
   return jwt.sign(
     {
@@ -31,6 +32,7 @@ export const generateAccessToken = (
       email,
       type: "access",
       tv: tokenVersion,
+      ...(sessionId ? { sid: sessionId } : {}),
       iat: Math.floor(Date.now() / 1000),
     },
     getJwtSecret(),
@@ -40,13 +42,15 @@ export const generateAccessToken = (
 
 export const generateRefreshToken = (
   userId: string,
-  tokenVersion: number = 0
+  tokenVersion: number = 0,
+  sessionId?: string
 ): string => {
   return jwt.sign(
     {
       userId,
       type: "refresh",
       tv: tokenVersion,
+      ...(sessionId ? { sid: sessionId } : {}),
       iat: Math.floor(Date.now() / 1000),
     },
     getJwtSecret(),

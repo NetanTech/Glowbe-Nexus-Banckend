@@ -6,10 +6,7 @@ import {
   AuthRequest,
 } from "../middleware/auth";
 import { twoFaSetupLimiter, twoFaVerifyLimiter } from "../middleware/rateLimit";
-import {
-  generateAccessToken,
-  generateRefreshToken,
-} from "../utils/auth";
+import { openSession } from "../services/sessionService";
 import { PUBLIC_USER_FIELDS, type PublicUser } from "../types/user";
 import {
   buildTotpSetup,
@@ -418,16 +415,20 @@ router.post("/verify-login", authenticatePre2fa, twoFaVerifyLimiter, async (req:
     );
 
     const tokenVersion = user.token_version || 0;
-    const accessToken = generateAccessToken(user.user_id, user.email, tokenVersion);
-    const refreshToken = generateRefreshToken(user.user_id, tokenVersion);
+    const tokens = await openSession({
+      req,
+      userId: user.user_id,
+      email: user.email,
+      tokenVersion,
+    });
 
     res.json({
       success: true,
       message: "Logged in successfully",
       data: {
         user: publicUser,
-        accessToken,
-        refreshToken,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
       },
     });
   } catch (error) {
