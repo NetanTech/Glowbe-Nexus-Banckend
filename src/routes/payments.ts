@@ -15,6 +15,7 @@ import {
   verifyFlutterwaveByReference,
   verifyFlutterwaveWebhookSignature,
 } from "../services/flutterwaveService";
+import { notifyUser, safeNotify } from "../services/notificationService";
 import { creditWallet, ensureUserWallets, serializeWallet } from "../services/walletService";
 
 const router = express.Router();
@@ -163,6 +164,19 @@ async function fulfillPaystackIntent(reference: string, source: "webhook" | "ver
     description: "Wallet topup via Paystack",
     metadata: { source: fulfilledVia, gateway_response: verified.gateway_response },
   });
+  if (credit.created) {
+    safeNotify(
+      notifyUser({
+        userId: intent.user_id,
+        kind: "money",
+        category: "Wallet",
+        icon: "deposit",
+        title: "Deposit confirmed",
+        body: `${intent.currency} ${Number(intent.amount).toLocaleString()} was added to your wallet. Ref ${intent.reference}.`,
+        href: "/wallet",
+      })
+    );
+  }
 
   await query(
     `update payment_intents
@@ -245,6 +259,19 @@ async function fulfillFlutterwaveIntent(reference: string, source: "webhook" | "
     description: "Wallet topup via Flutterwave",
     metadata: { source, flw_ref: verified.flw_ref, processor_response: verified.processor_response },
   });
+  if (credit.created) {
+    safeNotify(
+      notifyUser({
+        userId: intent.user_id,
+        kind: "money",
+        category: "Wallet",
+        icon: "deposit",
+        title: "Deposit confirmed",
+        body: `${intent.currency} ${expected.toLocaleString()} was added to your wallet. Ref ${intent.reference}.`,
+        href: "/wallet",
+      })
+    );
+  }
 
   await query(
     `update payment_intents

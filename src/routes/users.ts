@@ -6,6 +6,7 @@ import type { UploadApiResponse } from "cloudinary";
 import { queryOne } from "../config/database";
 import { authenticateToken, AuthRequest } from "../middleware/auth";
 import { avatarFolder, getCloudinary, isCloudinaryConfigured } from "../config/cloudinary";
+import { notifyAdmins, notifyUser, safeNotify } from "../services/notificationService";
 import { PUBLIC_USER_FIELDS, type PublicUser } from "../types/user";
 
 const router = express.Router();
@@ -191,6 +192,27 @@ router.post(
          where user_id = $5
          returning ${PUBLIC_USER_FIELDS}`,
         [country, dob.toISOString().slice(0, 10), bvnHash, bvn.slice(-4), userId]
+      );
+
+      safeNotify(
+        notifyUser({
+          userId,
+          kind: "kyc",
+          category: "Security",
+          icon: "monitor",
+          title: "Identity submitted",
+          body: "We saved your verification details.",
+          href: "/dashboard",
+        })
+      );
+      safeNotify(
+        notifyAdmins({
+          prefId: "n2",
+          icon: "shield",
+          title: "Identity submitted",
+          body: `${req.user!.name || "A user"} is waiting for review.`,
+          href: "/users",
+        })
       );
 
       res.status(200).json({

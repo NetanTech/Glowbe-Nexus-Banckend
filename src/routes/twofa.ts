@@ -6,6 +6,7 @@ import {
   AuthRequest,
 } from "../middleware/auth";
 import { twoFaSetupLimiter, twoFaVerifyLimiter } from "../middleware/rateLimit";
+import { notifyUser, safeNotify } from "../services/notificationService";
 import { openSession } from "../services/sessionService";
 import { PUBLIC_USER_FIELDS, type PublicUser } from "../types/user";
 import {
@@ -218,6 +219,18 @@ router.post("/confirm", authenticateToken, twoFaVerifyLimiter, async (req: AuthR
       [encryptSecret(secret), JSON.stringify(records), user.user_id]
     );
 
+    safeNotify(
+      notifyUser({
+        userId: req.user!.id,
+        kind: "sensitive",
+        category: "Security",
+        icon: "monitor",
+        title: "Two-factor authentication is on",
+        body: "Your account now asks for an authenticator code at sign-in.",
+        href: "/settings",
+      })
+    );
+
     res.json({
       success: true,
       message: "Two-factor authentication is on. Save your backup codes now.",
@@ -315,6 +328,18 @@ router.post("/disable", authenticateToken, twoFaVerifyLimiter, async (req: AuthR
            updated_at = now()
        where user_id = $1`,
       [user.user_id]
+    );
+
+    safeNotify(
+      notifyUser({
+        userId: user.user_id,
+        kind: "sensitive",
+        category: "Security",
+        icon: "monitor",
+        title: "Two-factor authentication was turned off",
+        body: "Sign-in no longer asks for an authenticator code. Turn it back on if this was not you.",
+        href: "/settings",
+      })
     );
 
     res.json({ success: true, message: "Two-factor authentication has been turned off." });

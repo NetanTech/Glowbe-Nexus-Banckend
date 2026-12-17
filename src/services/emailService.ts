@@ -1,4 +1,27 @@
+import { queryOne } from "../config/database";
+
 type SendResult = { queued: boolean; preview: boolean; provider?: string };
+
+function esc(value: string) {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+export async function resolveAcademySmmEmail() {
+  try {
+    const row = await queryOne<{ value: string }>(
+      `select value from academy_settings where key = 'smm_email'`
+    );
+    const fromAdmin = (row?.value || "").trim();
+    if (fromAdmin) return fromAdmin;
+  } catch (error) {
+    console.warn("[email] academy_settings unavailable", error);
+  }
+  return (process.env.ACADEMY_SMM_EMAIL || "").trim();
+}
 
 function isDev() {
   return process.env.NODE_ENV !== "production";
@@ -244,34 +267,49 @@ export async function sendAcademyAccessRequestEmail(params: {
   buyerEmail: string;
   googleEmail: string;
   courseTitle: string;
-  unlockedTitles: string[];
+  unlocked: { title: string; playlistUrl: string; videoIds: string[] }[];
   reference: string;
   adminUrl: string;
 }) {
-  const to = (process.env.ACADEMY_SMM_EMAIL || process.env.EMAIL_FROM || "").trim();
+  const to = await resolveAcademySmmEmail();
   if (!to) {
-    console.warn("[email] ACADEMY_SMM_EMAIL not set; skipping access-request email");
+    console.warn("[email] Academy manager email is not set; skipping access-request email");
     return { queued: false, preview: true, provider: "skipped" as const };
   }
-  const list = params.unlockedTitles.map((t) => `• ${t}`).join("\n");
-  const subject = `New Academy access request · ${params.courseTitle}`;
+  const blocks = params.unlocked
+    .map((c) => {
+      const ids = c.videoIds.length ? c.videoIds.join(", ") : "not set yet (add them in the admin catalogue)";
+      const playlist = c.playlistUrl || "not set yet";
+      return `- ${c.title}\n  Playlist: ${playlist}\n  Video IDs: ${ids}`;
+    })
+    .join("\n");
+  const subject = `New Academy access request: ${params.courseTitle}`;
   const text =
     `Buyer: ${params.buyerName} <${params.buyerEmail}>\n` +
     `Google email for YouTube: ${params.googleEmail}\n` +
     `Purchased: ${params.courseTitle}\n` +
-    `Unlocks:\n${list}\n` +
+    `Unlocks:\n${blocks}\n` +
     `Reference: ${params.reference}\n` +
     `Admin queue: ${params.adminUrl}\n\n` +
-    `Add this Google email to every private video for the unlocked courses in YouTube Studio, then mark as granted.`;
+    `Add this Google email to every private video listed above in YouTube Studio, then mark as granted.`;
   const html = wrapHtml(
     "New Academy access request",
-    `<p><strong>Buyer:</strong> ${params.buyerName} &lt;${params.buyerEmail}&gt;</p>
-     <p><strong>Google email:</strong> ${params.googleEmail}</p>
-     <p><strong>Purchased:</strong> ${params.courseTitle}</p>
-     <p><strong>Unlocks:</strong></p>
-     <ul>${params.unlockedTitles.map((t) => `<li>${t}</li>`).join("")}</ul>
-     <p><strong>Reference:</strong> ${params.reference}</p>
-     <p><a href="${params.adminUrl}">Open admin queue</a></p>`
+    `<p><strong>Buyer:</strong> ${esc(params.buyerName)} &lt;${esc(params.buyerEmail)}&gt;</p>
+     <p><strong>Google email:</strong> ${esc(params.googleEmail)}</p>
+     <p><strong>Purchased:</strong> ${esc(params.courseTitle)}</p>
+     <ul>${params.unlocked
+       .map((c) => {
+         const ids = c.videoIds.length
+           ? esc(c.videoIds.join(", "))
+           : "not set yet (add them in the admin catalogue)";
+         const playlist = c.playlistUrl
+           ? `<a href="${esc(c.playlistUrl)}">${esc(c.playlistUrl)}</a>`
+           : "not set yet";
+         return `<li><strong>${esc(c.title)}</strong><br/>Playlist: ${playlist}<br/>Video IDs: ${ids}</li>`;
+       })
+       .join("")}</ul>
+     <p><strong>Reference:</strong> ${esc(params.reference)}</p>
+     <p><a href="${esc(params.adminUrl)}">Open admin queue</a></p>`
   );
   return emailService.sendMail(to, subject, html, text, "academy-access-request");
 }
@@ -300,12 +338,12 @@ export async function sendAcademyCourseReadyEmail(params: {
      <ul>${params.courses
        .map(
          (c) =>
-           `<li><strong>${c.title}</strong>${
-             c.playlistUrl ? ` — <a href="${c.playlistUrl}">Open playlist</a>` : ""
+           `<li><strong>${esc(c.title)}</strong>${
+             c.playlistUrl ? `: <a href="${esc(c.playlistUrl)}">Open playlist</a>` : ""
            }</li>`
        )
        .join("")}</ul>
-     <p><a href="${params.myCoursesUrl}">My courses</a></p>
+     <p><a href="${esc(params.myCoursesUrl)}">My Purchases</a></p>
      <p style="color:#667085;font-size:13px">Private videos only work when you are signed in with that exact Google account.</p>`
   );
   return emailService.sendMail(params.to, subject, html, text, "academy-course-ready");
@@ -359,35 +397,46 @@ export async function sendAcademyRemoveAccessDigestEmail(params: {
     googleEmail: string;
     courseTitle: string;
     unlockedTitles: string[];
+    videoIds: string[];
+    playlists: string[];
     expiresAt: string | null;
   }[];
   adminUrl: string;
 }) {
-  const to = (process.env.ACADEMY_SMM_EMAIL || process.env.EMAIL_FROM || "").trim();
+  const to = await resolveAcademySmmEmail();
   if (!to || params.items.length === 0) {
+    if (!to && params.items.length > 0) {
+      console.warn("[email] Academy manager email is not set; skipping remove-access digest");
+    }
     return { queued: false, preview: true, provider: "skipped" as const };
   }
   const subject = `Academy: remove YouTube access (${params.items.length})`;
   const text =
     params.items
-      .map(
-        (i) =>
-          `- ${i.buyerName} · ${i.googleEmail} · ${i.courseTitle} (unlocks: ${i.unlockedTitles.join(
-            ", "
-          )}) · ended ${i.expiresAt || "n/a"}`
-      )
+      .map((i) => {
+        const ids = i.videoIds.length ? i.videoIds.join(", ") : "not set";
+        return (
+          `- ${i.buyerName} <${i.googleEmail}> bought ${i.courseTitle}\n` +
+          `  Unlocks: ${i.unlockedTitles.join(", ") || i.courseTitle}\n` +
+          `  Video IDs: ${ids}\n` +
+          `  Ended: ${i.expiresAt || "n/a"}`
+        );
+      })
       .join("\n") + `\n\nAdmin: ${params.adminUrl}`;
   const html = wrapHtml(
     "Remove expired YouTube access",
     `<p>${params.items.length} purchase(s) need YouTube access removed.</p>
      <ul>${params.items
-       .map(
-         (i) =>
-           `<li><strong>${i.buyerName}</strong> · ${i.googleEmail} · ${i.courseTitle}<br/>
-            Unlocks: ${i.unlockedTitles.join(", ")} · ended ${i.expiresAt || "n/a"}</li>`
-       )
+       .map((i) => {
+         const ids = i.videoIds.length ? esc(i.videoIds.join(", ")) : "not set";
+         return `<li><strong>${esc(i.buyerName)}</strong> &lt;${esc(i.googleEmail)}&gt; · ${esc(
+           i.courseTitle
+         )}<br/>Unlocks: ${esc(i.unlockedTitles.join(", ") || i.courseTitle)}<br/>Video IDs: ${ids}<br/>Ended: ${esc(
+           i.expiresAt || "n/a"
+         )}</li>`;
+       })
        .join("")}</ul>
-     <p><a href="${params.adminUrl}">Open expired queue</a></p>`
+     <p><a href="${esc(params.adminUrl)}">Open expired queue</a></p>`
   );
   return emailService.sendMail(to, subject, html, text, "academy-remove-digest");
 }

@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import type { Request } from "express";
 import { query, queryOne } from "../config/database";
+import { notifyUser, safeNotify } from "./notificationService";
 import { generateAccessToken, generateRefreshToken } from "../utils/auth";
 
 export type SessionRow = {
@@ -56,11 +57,33 @@ export async function openSession(input: {
 }) {
   const sessionId = crypto.randomUUID();
   const ua = input.req.get("user-agent") || null;
+  const label = deviceLabel(ua || undefined);
+  const prior = await queryOne(
+    `select session_id from user_sessions where user_id = $1 limit 1`,
+    [input.userId]
+  );
+  const sameDevice = await queryOne(
+    `select session_id from user_sessions where user_id = $1 and device_label = $2 limit 1`,
+    [input.userId, label]
+  );
   await query(
     `insert into user_sessions (session_id, user_id, user_agent, ip, device_label)
      values ($1, $2, $3, $4, $5)`,
-    [sessionId, input.userId, ua, clientIp(input.req), deviceLabel(ua || undefined)]
+    [sessionId, input.userId, ua, clientIp(input.req), label]
   );
+  if (prior && !sameDevice) {
+    safeNotify(
+      notifyUser({
+        userId: input.userId,
+        kind: "signin",
+        category: "Security",
+        icon: "monitor",
+        title: "New sign-in to your account",
+        body: `${label}. If this was not you, secure your account.`,
+        href: "/settings",
+      })
+    );
+  }
   return {
     sessionId,
     accessToken: generateAccessToken(input.userId, input.email, input.tokenVersion, sessionId),

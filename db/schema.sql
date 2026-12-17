@@ -479,10 +479,89 @@ create table if not exists public.academy_preview_videos (
   updated_at timestamptz not null default now()
 );
 
-insert into public.academy_preview_videos (title, youtube_video_id, sort_order)
+insert into public.academy_preview_videos (title, youtube_video_id, sort_order, active)
 select * from (values
-  ('What you will learn in Foundation', 'dQw4w9WgXcQ', 1),
-  ('Market structure preview', 'dQw4w9WgXcQ', 2)
-) as v(title, youtube_video_id, sort_order)
+  ('What you will learn in Foundation', 'dQw4w9WgXcQ', 1, false),
+  ('Market structure preview', 'dQw4w9WgXcQ', 2, false)
+) as v(title, youtube_video_id, sort_order, active)
 where not exists (select 1 from public.academy_preview_videos limit 1);
+
+update public.academy_preview_videos
+set active = false, updated_at = now()
+where youtube_video_id = 'dQw4w9WgXcQ'
+  and active = true;
+
+create table if not exists public.app_job_runs (
+  job_name text primary key,
+  last_run_on date not null,
+  last_run_at timestamptz not null default now()
+);
+
+create table if not exists public.academy_settings (
+  key text primary key,
+  value text not null default '',
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.support_tickets (
+  ticket_id uuid primary key default gen_random_uuid(),
+  reference text not null unique,
+  user_id uuid not null references public.users (user_id),
+  subject text not null,
+  category text not null,
+  status text not null default 'open'
+    check (status in ('open', 'in_progress', 'awaiting_user', 'resolved', 'closed')),
+  priority text not null default 'normal'
+    check (priority in ('high', 'normal', 'low')),
+  assignee_id uuid references public.users (user_id),
+  assignee_name text,
+  related_ref text,
+  user_unread boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists support_tickets_user_idx
+  on public.support_tickets (user_id, updated_at desc);
+
+create index if not exists support_tickets_status_idx
+  on public.support_tickets (status, updated_at desc);
+
+create table if not exists public.support_messages (
+  message_id uuid primary key default gen_random_uuid(),
+  ticket_id uuid not null references public.support_tickets (ticket_id) on delete cascade,
+  author_role text not null check (author_role in ('user', 'agent', 'system')),
+  author_id uuid,
+  author_name text,
+  body text not null,
+  attachment_name text,
+  attachment_size text,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists support_messages_ticket_idx
+  on public.support_messages (ticket_id, created_at asc);
+
+create table if not exists public.notifications (
+  notification_id uuid primary key default gen_random_uuid(),
+  recipient_id uuid not null references public.users (user_id) on delete cascade,
+  audience text not null,
+  kind text not null,
+  category text not null,
+  icon text not null,
+  title text not null,
+  body text not null,
+  href text,
+  read_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists notifications_recipient_idx
+  on public.notifications (recipient_id, audience, created_at desc);
+
+create table if not exists public.notification_preferences (
+  user_id uuid primary key references public.users (user_id) on delete cascade,
+  prefs jsonb not null,
+  updated_at timestamptz not null default now()
+);
 

@@ -15,6 +15,7 @@ import {
 import { authenticateToken, AuthRequest } from "../middleware/auth";
 import { authLimiter, authStrictLimiter } from "../middleware/rateLimit";
 import { emailService } from "../services/emailService";
+import { notifyUser, safeNotify } from "../services/notificationService";
 import { PUBLIC_USER_FIELDS, type PublicUser } from "../types/user";
 import { ensureUserWallets } from "../services/walletService";
 import {
@@ -694,6 +695,18 @@ router.post("/reset-password", async (req: Request, res: Response) => {
     await revokeAllSessions(check.userId);
 
     emailService.sendPasswordChangedEmail(email).catch((error) => console.error("Password changed email failed:", error));
+    safeNotify(
+      notifyUser({
+        userId: check.userId,
+        kind: "sensitive",
+        category: "Security",
+        icon: "monitor",
+        title: "Password changed",
+        body: "Your Glowbe Nexus password was reset. If this was not you, contact support.",
+        href: "/settings",
+        skipEmail: true,
+      })
+    );
 
     res.json({
       success: true,
@@ -751,6 +764,18 @@ router.post("/change-password", authenticateToken, async (req: AuthRequest, res:
     await revokeAllSessions(user.user_id);
 
     emailService.sendPasswordChangedEmail(user.email).catch((error) => console.error("Password changed email failed:", error));
+    safeNotify(
+      notifyUser({
+        userId: user.user_id,
+        kind: "sensitive",
+        category: "Security",
+        icon: "monitor",
+        title: "Password changed",
+        body: "Your Glowbe Nexus password was updated.",
+        href: "/settings",
+        skipEmail: true,
+      })
+    );
 
     const tokens = await openSession({
       req,
@@ -852,6 +877,23 @@ function adminFrontendBaseUrl() {
     process.env.FRONTEND_ADMIN_URL ||
     "http://localhost:3001"
   ).replace(/\/+$/, "");
+}
+
+function destinationAfterGoogle(
+  user: AuthUser,
+  requested: string,
+  audience: "user" | "admin"
+) {
+  const safe =
+    requested.startsWith("/") && !requested.startsWith("//") ? requested : "/dashboard";
+  if (audience === "admin") return safe;
+  const identityDone = Boolean(user.identity_submitted_at);
+  const onboarding =
+    safe === "/verify-identity" ||
+    safe.startsWith("/verify-identity/") ||
+    safe.startsWith("/verify-identity?");
+  if (identityDone) return onboarding ? "/dashboard" : safe;
+  return "/verify-identity";
 }
 
 function oauthFrontBase(audience: "user" | "admin") {
@@ -983,7 +1025,7 @@ router.get("/google/callback", authLimiter, async (req: Request, res: Response) 
     const params = new URLSearchParams({
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
-      next: state.next || "/dashboard",
+      next: destinationAfterGoogle(user, state.next || "/dashboard", audience),
     });
     res.redirect(`${front}/auth/google/callback?${params.toString()}`);
   } catch (error) {

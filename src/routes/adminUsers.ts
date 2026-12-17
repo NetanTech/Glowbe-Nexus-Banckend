@@ -9,6 +9,7 @@ import {
   getUserWallets,
   serializeWallet,
 } from "../services/walletService";
+import { notifyUser, safeNotify } from "../services/notificationService";
 
 const router = express.Router();
 
@@ -497,6 +498,17 @@ router.post("/:userId/wallet-adjust", async (req: AuthRequest, res: Response) =>
           });
 
     const wallets = await getUserWallets(userId);
+    safeNotify(
+      notifyUser({
+        userId,
+        kind: "money",
+        category: "Wallet",
+        icon: direction === "credit" ? "deposit" : "withdraw",
+        title: direction === "credit" ? "Wallet credited" : "Wallet debited",
+        body: `${currency} ${amount.toLocaleString()} ${direction === "credit" ? "was added to" : "was taken from"} your wallet. ${reason}`,
+        href: "/wallet",
+      })
+    );
     res.json({
       success: true,
       message: `Wallet ${direction} applied`,

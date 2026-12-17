@@ -2,6 +2,7 @@ import express, { Request, Response } from "express";
 import crypto from "crypto";
 import { query, queryOne } from "../config/database";
 import { authenticateToken, AuthRequest } from "../middleware/auth";
+import { notifyAdmins, notifyUser, safeNotify } from "../services/notificationService";
 import { authStrictLimiter } from "../middleware/rateLimit";
 import {
   accessStatusToPurchaseStatus,
@@ -190,6 +191,7 @@ router.get("/previews", async (_req: Request, res: Response) => {
       `select preview_id, title, youtube_video_id, sort_order
        from academy_preview_videos
        where active = true
+         and youtube_video_id <> 'dQw4w9WgXcQ'
        order by sort_order asc, created_at asc`
     );
     res.json({
@@ -254,8 +256,24 @@ router.post(
         }
       }
 
-      const wallet = await getWallet(req.user!.id, course.currency);
+      if (course.currency !== "USD") {
+        res.status(400).json({
+          success: false,
+          message: "This course is not priced in USD yet. Save the USD price in the admin catalogue first.",
+        });
+        return;
+      }
+
+      const wallet = await getWallet(req.user!.id, "USD");
       const available = wallet ? Number(wallet.available) : 0;
+      if (isRenewal && (course.renewal_price == null || Number(course.renewal_price) <= 0)) {
+        res.status(400).json({
+          success: false,
+          message: "A renewal price has not been set for this course yet.",
+        });
+        return;
+      }
+
       const price =
         isRenewal && course.renewal_price != null
           ? Number(course.renewal_price)
@@ -272,8 +290,8 @@ router.post(
       if (available < price) {
         res.status(400).json({
           success: false,
-          message: `Insufficient ${course.currency} wallet balance. Fund your ${course.currency} wallet to buy this course.`,
-          data: { required: price, available, currency: course.currency },
+          message: `Insufficient USD wallet balance. Fund your USD wallet to buy this course.`,
+          data: { required: price, available, currency: "USD" },
         });
         return;
       }
@@ -287,7 +305,7 @@ router.post(
       try {
         await debitWallet({
           userId: req.user!.id,
-          currency: course.currency,
+          currency: "USD",
           amount: price,
           reference,
           provider: "wallet",
@@ -326,7 +344,7 @@ router.post(
           course.course_id,
           course.title,
           course.badge,
-          course.currency,
+          "USD",
           price,
           accessStatusToPurchaseStatus("pending"),
           reference,
@@ -334,7 +352,7 @@ router.post(
           "YouTube playlist",
           "YouTube",
           plan,
-          `${course.currency} wallet`,
+          "USD wallet",
           accessEndsAt,
           googleEmail,
           isRenewal,
@@ -351,12 +369,35 @@ router.post(
         buyerEmail: req.user!.email,
         googleEmail,
         courseTitle: course.title,
-        unlockedTitles: unlocked.map((c) => c.title),
+        unlocked: unlocked.map((c) => ({
+          title: c.title,
+          playlistUrl: playlistFor(c),
+          videoIds: parseVideoIds(c.video_ids),
+        })),
         reference,
         adminUrl: `${adminBase()}/academy?tab=access`,
       }).catch((err) => console.error("Academy SMM email failed:", err));
 
       const wallets = await ensureUserWallets(req.user!.id);
+      safeNotify(
+        notifyUser({
+          userId: req.user!.id,
+          kind: "courses",
+          category: "Purchases",
+          icon: "link",
+          title: "Course payment received",
+          body: `${course.title} is pending access. We will tell you when the link is ready.`,
+          href: "/purchases",
+        })
+      );
+      safeNotify(
+        notifyAdmins({
+          icon: "crown",
+          title: "Course purchase pending",
+          body: `${req.user!.name || "A buyer"} paid for ${course.title}.`,
+          href: "/academy",
+        })
+      );
 
       res.status(201).json({
         success: true,

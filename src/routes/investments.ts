@@ -3,6 +3,7 @@ import express, { Response } from "express";
 import { query, queryOne } from "../config/database";
 import { authenticateToken, AuthRequest } from "../middleware/auth";
 import { authStrictLimiter } from "../middleware/rateLimit";
+import { notifyUser, safeNotify } from "../services/notificationService";
 import { ensureUserWallets, lockWallet, serializeWallet } from "../services/walletService";
 
 const router = express.Router();
@@ -223,6 +224,17 @@ router.post("/", authenticateToken, authStrictLimiter, async (req: AuthRequest, 
     );
 
     const wallets = await ensureUserWallets(req.user!.id);
+    safeNotify(
+      notifyUser({
+        userId: req.user!.id,
+        kind: "investment",
+        category: "Investments",
+        icon: "chart",
+        title: "Investment created",
+        body: `${portfolio.name} (${reference}) is active.`,
+        href: "/investments",
+      })
+    );
     res.status(201).json({
       success: true,
       message: "Investment created",

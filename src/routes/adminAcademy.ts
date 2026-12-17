@@ -1,5 +1,5 @@
 import express, { Response } from "express";
-import { query, queryOne } from "../config/database";
+import { pool, query, queryOne } from "../config/database";
 import { authenticateToken, AuthRequest, requireAdmin } from "../middleware/auth";
 import {
   accessStatusToPurchaseStatus,
@@ -17,6 +17,7 @@ import {
 import {
   sendAcademyCourseReadyEmail,
 } from "../services/emailService";
+import { notifyUser, safeNotify } from "../services/notificationService";
 
 const router = express.Router();
 
@@ -109,25 +110,53 @@ router.patch("/courses/:courseId", async (req: AuthRequest, res: Response) => {
 
     const body = req.body || {};
     const videoIds = Array.isArray(body.videoIds)
-      ? body.videoIds.map(String)
+      ? body.videoIds.map(String).map((id) => id.trim()).filter(Boolean)
       : parseVideoIds(body.videoIds ?? existing.video_ids);
+
+    const price =
+      body.price == null || body.price === "" ? null : Number(body.price);
+    if (price != null && (!Number.isFinite(price) || price <= 0)) {
+      res.status(400).json({ success: false, message: "Enter a USD price greater than 0." });
+      return;
+    }
+
+    const hasRenewal = Object.prototype.hasOwnProperty.call(body, "renewalPrice");
+    let renewalPrice: number | null = null;
+    if (hasRenewal && body.renewalPrice != null && body.renewalPrice !== "") {
+      renewalPrice = Number(body.renewalPrice);
+      if (!Number.isFinite(renewalPrice) || renewalPrice <= 0) {
+        res.status(400).json({
+          success: false,
+          message: "Renewal price must be a USD amount greater than 0, or left blank.",
+        });
+        return;
+      }
+    }
+
+    const playlist =
+      typeof body.youtubePlaylistUrl === "string" ? body.youtubePlaylistUrl.trim() : null;
 
     const row = await queryOne<AcademyCourseRow>(
       `update academy_courses set
          price = coalesce($1, price),
-         renewal_price = coalesce($2, renewal_price),
-         youtube_playlist_url = coalesce($3, youtube_playlist_url),
-         video_ids = $4::jsonb,
-         access_url = coalesce(nullif($3, ''), access_url),
+         currency = 'USD',
+         renewal_price = case when $2::boolean then $3 else renewal_price end,
+         youtube_playlist_url = coalesce($4, youtube_playlist_url),
+         video_ids = $5::jsonb,
+         access_url = case
+           when $4 is null or $4 = '' then access_url
+           else $4
+         end,
          link_host = 'YouTube',
          link_label = 'YouTube playlist',
          updated_at = now()
-       where course_id = $5
+       where course_id = $6
        returning *`,
       [
-        body.price != null ? Number(body.price) : null,
-        body.renewalPrice != null ? Number(body.renewalPrice) : null,
-        typeof body.youtubePlaylistUrl === "string" ? body.youtubePlaylistUrl.trim() : null,
+        price,
+        hasRenewal,
+        renewalPrice,
+        playlist,
         JSON.stringify(videoIds),
         req.params.courseId,
       ]
@@ -215,9 +244,22 @@ router.post("/access/:purchaseId/grant", async (req: AuthRequest, res: Response)
           title: c.title,
           playlistUrl: playlistFor(c),
         })),
-        myCoursesUrl: `${frontendBase()}/my-courses`,
+        myCoursesUrl: `${frontendBase()}/purchases`,
       }).catch((err) => console.error("Course ready email failed:", err));
     }
+
+    safeNotify(
+      notifyUser({
+        userId: purchase.user_id,
+        kind: "courses",
+        category: "Purchases",
+        icon: "link",
+        title: "Your course link is ready",
+        body: `${purchase.title} is available in My Purchases.`,
+        href: "/purchases",
+        skipEmail: true,
+      })
+    );
 
     res.json({
       success: true,
@@ -331,8 +373,8 @@ router.post("/access/manual", async (req: AuthRequest, res: Response) => {
         course.course_id,
         course.title,
         course.badge,
-        course.currency,
-        Math.max(Number(course.price) || 0.01, 0.01),
+        "USD",
+        course.currency === "USD" ? Math.max(Number(course.price) || 0.01, 0.01) : 0.01,
         accessStatusToPurchaseStatus("granted"),
         reference,
         playlistFor(course),
@@ -397,6 +439,178 @@ router.get("/buyers.csv", async (req: AuthRequest, res: Response) => {
     res.send([header, ...lines].join("\n"));
   } catch (error) {
     console.error("Admin buyers csv error:", error);
+    res.status(500).json({ success: false, message: "Something went wrong!" });
+  }
+});
+
+async function ensureAcademySettingsTable() {
+  await query(
+    `create table if not exists public.academy_settings (
+       key text primary key,
+       value text not null default '',
+       updated_at timestamptz not null default now()
+     )`
+  );
+}
+
+router.get("/settings", async (_req: AuthRequest, res: Response) => {
+  try {
+    await ensureAcademySettingsTable();
+    const row = await queryOne<{ value: string }>(
+      `select value from academy_settings where key = 'smm_email'`
+    );
+    const dbEmail = (row?.value || "").trim();
+    const envEmail = (process.env.ACADEMY_SMM_EMAIL || "").trim();
+    res.json({
+      success: true,
+      data: {
+        smmEmail: dbEmail || envEmail,
+        smmEmailFrom: dbEmail ? "admin" : envEmail ? "env" : "unset",
+      },
+    });
+  } catch (error) {
+    console.error("Admin academy settings error:", error);
+    res.status(500).json({ success: false, message: "Something went wrong!" });
+  }
+});
+
+router.patch("/settings", async (req: AuthRequest, res: Response) => {
+  try {
+    await ensureAcademySettingsTable();
+    const smmEmail =
+      typeof req.body?.smmEmail === "string" ? req.body.smmEmail.trim().toLowerCase() : "";
+    if (smmEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(smmEmail)) {
+      res.status(400).json({
+        success: false,
+        message: "Enter a valid email for the social media manager.",
+      });
+      return;
+    }
+
+    await query(
+      `insert into academy_settings (key, value, updated_at)
+       values ('smm_email', $1, now())
+       on conflict (key) do update
+         set value = excluded.value, updated_at = now()`,
+      [smmEmail]
+    );
+
+    const envEmail = (process.env.ACADEMY_SMM_EMAIL || "").trim();
+    res.json({
+      success: true,
+      data: {
+        smmEmail: smmEmail || envEmail,
+        smmEmailFrom: smmEmail ? "admin" : envEmail ? "env" : "unset",
+      },
+    });
+  } catch (error) {
+    console.error("Admin academy settings update error:", error);
+    res.status(500).json({ success: false, message: "Something went wrong!" });
+  }
+});
+
+router.put("/previews", async (req: AuthRequest, res: Response) => {
+  const raw = Array.isArray(req.body?.previews) ? req.body.previews : null;
+  if (!raw) {
+    res.status(400).json({ success: false, message: "previews array is required" });
+    return;
+  }
+
+  const parsed: {
+    id: string | null;
+    title: string;
+    youtubeVideoId: string;
+    sortOrder: number;
+    active: boolean;
+  }[] = [];
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i] || {};
+    const title = typeof item.title === "string" ? item.title.trim() : "";
+    const youtubeVideoId =
+      typeof item.youtubeVideoId === "string" ? item.youtubeVideoId.trim() : "";
+    if (!title || !/^[\w-]{6,32}$/.test(youtubeVideoId)) {
+      res.status(400).json({
+        success: false,
+        message: "Each preview needs a title and a YouTube video ID.",
+      });
+      return;
+    }
+    parsed.push({
+      id: typeof item.id === "string" && item.id ? item.id : null,
+      title,
+      youtubeVideoId,
+      sortOrder: Number.isFinite(Number(item.sortOrder)) ? Number(item.sortOrder) : i + 1,
+      active: item.active !== false,
+    });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const keep: string[] = [];
+    for (const item of parsed) {
+      if (item.id) {
+        const updated = await client.query<{ preview_id: string }>(
+          `update academy_preview_videos
+             set title = $1, youtube_video_id = $2, sort_order = $3, active = $4, updated_at = now()
+           where preview_id = $5
+           returning preview_id`,
+          [item.title, item.youtubeVideoId, item.sortOrder, item.active, item.id]
+        );
+        if (updated.rows[0]) {
+          keep.push(updated.rows[0].preview_id);
+          continue;
+        }
+      }
+      const inserted = await client.query<{ preview_id: string }>(
+        `insert into academy_preview_videos (title, youtube_video_id, sort_order, active)
+         values ($1, $2, $3, $4)
+         returning preview_id`,
+        [item.title, item.youtubeVideoId, item.sortOrder, item.active]
+      );
+      keep.push(inserted.rows[0].preview_id);
+    }
+
+    if (keep.length) {
+      await client.query(`delete from academy_preview_videos where not (preview_id = any($1::uuid[]))`, [
+        keep,
+      ]);
+    } else {
+      await client.query(`delete from academy_preview_videos`);
+    }
+    await client.query("commit");
+  } catch (error) {
+    await client.query("rollback");
+    console.error("Admin save previews error:", error);
+    res.status(500).json({ success: false, message: "Something went wrong!" });
+    return;
+  } finally {
+    client.release();
+  }
+
+  try {
+    const rows = await query<{
+      preview_id: string;
+      title: string;
+      youtube_video_id: string;
+      sort_order: number;
+      active: boolean;
+    }>(`select * from academy_preview_videos order by sort_order asc, created_at asc`);
+    res.json({
+      success: true,
+      data: {
+        previews: rows.map((r) => ({
+          id: r.preview_id,
+          title: r.title,
+          youtubeVideoId: r.youtube_video_id,
+          sortOrder: r.sort_order,
+          active: r.active,
+        })),
+      },
+    });
+  } catch (error) {
+    console.error("Admin save previews readback error:", error);
     res.status(500).json({ success: false, message: "Something went wrong!" });
   }
 });

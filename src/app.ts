@@ -20,7 +20,12 @@ import adminUsersRoutes from "./routes/adminUsers";
 import adminDashboardRoutes from "./routes/adminDashboard";
 import mentorshipRoutes from "./routes/mentorship";
 import investmentRoutes from "./routes/investments";
+import supportRoutes from "./routes/support";
+import adminSupportRoutes from "./routes/adminSupport";
+import notificationRoutes from "./routes/notifications";
+import adminNotificationRoutes from "./routes/adminNotifications";
 import { isCloudinaryConfigured } from "./config/cloudinary";
+import { startAcademyExpirySchedule } from "./jobs/scheduleAcademyExpiry";
 
 // Fail fast if JWT_SECRET is missing
 getJwtSecret();
@@ -165,6 +170,10 @@ app.get("/", (_req, res) => {
       adminDashboard: "/api/admin/dashboard",
       mentorship: "/api/mentorship",
       investments: "/api/investments",
+      support: "/api/support",
+      adminSupport: "/api/admin/support",
+      notifications: "/api/notifications",
+      adminNotifications: "/api/admin/notifications",
     },
   });
 });
@@ -184,6 +193,10 @@ app.use("/api/admin/users", adminUsersRoutes);
 app.use("/api/admin/dashboard", adminDashboardRoutes);
 app.use("/api/mentorship", mentorshipRoutes);
 app.use("/api/investments", investmentRoutes);
+app.use("/api/support", supportRoutes);
+app.use("/api/admin/support", adminSupportRoutes);
+app.use("/api/notifications", notificationRoutes);
+app.use("/api/admin/notifications", adminNotificationRoutes);
 
 // ====================
 // Global error handler
@@ -220,6 +233,7 @@ app.use((_req, res) => {
 app.listen(PORT, () => {
   console.log(`Glowbe Nexus Backend running on port ${PORT}`);
   console.log(`Cloudinary: ${isCloudinaryConfigured() ? "configured" : "missing"}`);
+  startAcademyExpirySchedule();
 });
 
 export default app;
