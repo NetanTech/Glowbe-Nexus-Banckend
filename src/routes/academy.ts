@@ -21,9 +21,9 @@ import {
   sendAcademyAccessRequestEmail,
 } from "../services/emailService";
 import {
-  debitWallet,
+  debitPurchase,
   ensureUserWallets,
-  getWallet,
+  purchaseCoverage,
   serializeWallet,
 } from "../services/walletService";
 
@@ -299,14 +299,21 @@ router.post(
       }
 
       const chargeAmount = walletCurrency === "NGN" ? ngnFromUsd(priceUsd) : priceUsd;
-      const wallet = await getWallet(req.user!.id, walletCurrency);
-      const available = wallet ? Number(wallet.available) : 0;
-
-      if (available < chargeAmount) {
+      const coverage = await purchaseCoverage(
+        req.user!.id,
+        walletCurrency,
+        chargeAmount,
+        usdNgnRate()
+      );
+      if (!coverage.ok) {
         res.status(400).json({
           success: false,
-          message: `Insufficient ${walletCurrency} wallet balance. Fund your ${walletCurrency} wallet to buy this course.`,
-          data: { required: chargeAmount, available, currency: walletCurrency },
+          message: "Insufficient wallet balance. Fund your NGN or USD wallet to buy this course.",
+          data: {
+            required: chargeAmount,
+            available: coverage.available,
+            currency: walletCurrency,
+          },
         });
         return;
       }
@@ -317,12 +324,14 @@ router.post(
           ? new Date(Date.now() + course.access_days * 24 * 60 * 60 * 1000)
           : null;
 
+      let paidWith = "USD wallet";
       try {
-        await debitWallet({
+        const paid = await debitPurchase({
           userId: req.user!.id,
           currency: walletCurrency,
           amount: chargeAmount,
           reference,
+          rate: usdNgnRate(),
           provider: "wallet",
           description: `Academy: ${course.title}${isRenewal ? " (renewal)" : ""}`,
           metadata: {
@@ -334,6 +343,7 @@ router.post(
             wallet_currency: walletCurrency,
           },
         });
+        paidWith = paid.paidWith;
       } catch (error) {
         const message = error instanceof Error ? error.message : "Could not debit wallet";
         res.status(400).json({ success: false, message });
@@ -370,7 +380,7 @@ router.post(
           "YouTube playlist",
           "YouTube",
           plan,
-          walletCurrency === "NGN" ? "NGN wallet" : "USD wallet",
+          paidWith,
           accessEndsAt,
           googleEmail,
           isRenewal,

@@ -1,5 +1,6 @@
 import express, { Response } from "express";
 import { authenticateToken, AuthRequest } from "../middleware/auth";
+import { usdNgnRate } from "../services/academyAccessService";
 import {
   ensureUserWallets,
   listLedger,
@@ -17,6 +18,7 @@ router.get("/", async (req: AuthRequest, res: Response) => {
       success: true,
       data: {
         wallets: wallets.map(serializeWallet),
+        usdNgnRate: usdNgnRate(),
       },
     });
   } catch (error) {
