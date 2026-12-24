@@ -384,6 +384,9 @@ export function otherCurrency(currency: WalletCurrency): WalletCurrency {
   return currency === "NGN" ? "USD" : "NGN";
 }
 
+// Academy purchases debit the matching wallet first, then convert any
+// shortfall from the other wallet so an NGN or USD balance can complete checkout.
+
 /** Convert an amount between NGN and USD. `up` covers a debit; `down` is spendable value. */
 export function convertPurchaseAmount(
   amount: number,
