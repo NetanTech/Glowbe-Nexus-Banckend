@@ -20,9 +20,9 @@ import {
   sendAcademyAccessRequestEmail,
 } from "../services/emailService";
 import {
-  debitWallet,
+  debitPurchase,
   ensureUserWallets,
-  getWallet,
+  purchaseCoverage,
   serializeWallet,
 } from "../services/walletService";
 
@@ -264,8 +264,6 @@ router.post(
         return;
       }
 
-      const wallet = await getWallet(req.user!.id, "USD");
-      const available = wallet ? Number(wallet.available) : 0;
       if (isRenewal && (course.renewal_price == null || Number(course.renewal_price) <= 0)) {
         res.status(400).json({
           success: false,
@@ -287,11 +285,12 @@ router.post(
         return;
       }
 
-      if (available < price) {
+      const coverage = await purchaseCoverage(req.user!.id, "USD", price, usdNgnRate());
+      if (!coverage.ok) {
         res.status(400).json({
           success: false,
-          message: `Insufficient USD wallet balance. Fund your USD wallet to buy this course.`,
-          data: { required: price, available, currency: "USD" },
+          message: "Insufficient wallet balance. Fund your NGN or USD wallet to buy this course.",
+          data: { required: price, available: coverage.available, currency: "USD" },
         });
         return;
       }
@@ -302,12 +301,14 @@ router.post(
           ? new Date(Date.now() + course.access_days * 24 * 60 * 60 * 1000)
           : null;
 
+      let paidWith = "USD wallet";
       try {
-        await debitWallet({
+        const paid = await debitPurchase({
           userId: req.user!.id,
           currency: "USD",
           amount: price,
           reference,
+          rate: usdNgnRate(),
           provider: "wallet",
           description: `Academy: ${course.title}${isRenewal ? " (renewal)" : ""}`,
           metadata: {
@@ -316,6 +317,7 @@ router.post(
             is_renewal: isRenewal,
           },
         });
+        paidWith = paid.paidWith;
       } catch (error) {
         const message = error instanceof Error ? error.message : "Could not debit wallet";
         res.status(400).json({ success: false, message });
@@ -352,7 +354,7 @@ router.post(
           "YouTube playlist",
           "YouTube",
           plan,
-          "USD wallet",
+          paidWith,
           accessEndsAt,
           googleEmail,
           isRenewal,

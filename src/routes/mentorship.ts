@@ -3,10 +3,11 @@ import crypto from "crypto";
 import { query, queryOne } from "../config/database";
 import { authenticateToken, AuthRequest } from "../middleware/auth";
 import { authStrictLimiter } from "../middleware/rateLimit";
+import { usdNgnRate } from "../services/academyAccessService";
 import {
-  debitWallet,
+  debitPurchase,
   ensureUserWallets,
-  getWallet,
+  purchaseCoverage,
   serializeWallet,
 } from "../services/walletService";
 
@@ -185,13 +186,12 @@ router.post(
 
       await ensureUserWallets(req.user!.id);
       const price = Number(tier.price);
-      const wallet = await getWallet(req.user!.id, tier.currency);
-      const available = wallet ? Number(wallet.available) : 0;
-      if (available < price) {
+      const coverage = await purchaseCoverage(req.user!.id, tier.currency, price, usdNgnRate());
+      if (!coverage.ok) {
         res.status(400).json({
           success: false,
-          message: `Insufficient ${tier.currency} wallet balance. Fund your ${tier.currency} wallet to subscribe.`,
-          data: { required: price, available, currency: tier.currency },
+          message: "Insufficient wallet balance. Fund your NGN or USD wallet to subscribe.",
+          data: { required: price, available: coverage.available, currency: tier.currency },
         });
         return;
       }
@@ -211,11 +211,12 @@ router.post(
       const reference = makeRef("SUB");
       const periodEnd = addDays(PERIOD_DAYS);
 
-      await debitWallet({
+      const paid = await debitPurchase({
         userId: req.user!.id,
         currency: tier.currency,
         amount: price,
         reference,
+        rate: usdNgnRate(),
         provider: "wallet",
         description: `Mentorship: ${tier.name}`,
         metadata: { tier_id: tier.tier_id, category: "Mentorship" },
@@ -242,7 +243,7 @@ router.post(
           tier.access_url,
           tier.link_label,
           tier.link_host,
-          `${tier.currency} wallet`,
+          paid.paidWith,
           periodEnd,
           JSON.stringify({ tier_id: tier.tier_id, billing: "monthly" }),
         ]
@@ -333,11 +334,11 @@ router.post(
 
       const price = Number(tier.price);
       await ensureUserWallets(req.user!.id);
-      const wallet = await getWallet(req.user!.id, tier.currency);
-      if (!wallet || Number(wallet.available) < price) {
+      const coverage = await purchaseCoverage(req.user!.id, tier.currency, price, usdNgnRate());
+      if (!coverage.ok) {
         res.status(400).json({
           success: false,
-          message: `Insufficient ${tier.currency} wallet balance to renew.`,
+          message: "Insufficient wallet balance to renew.",
         });
         return;
       }
@@ -346,11 +347,12 @@ router.post(
       const base = new Date(sub.current_period_end) > new Date() ? new Date(sub.current_period_end) : new Date();
       const periodEnd = addDays(PERIOD_DAYS, base);
 
-      await debitWallet({
+      const paid = await debitPurchase({
         userId: req.user!.id,
         currency: tier.currency,
         amount: price,
         reference,
+        rate: usdNgnRate(),
         provider: "wallet",
         description: `Mentorship renewal: ${tier.name}`,
         metadata: { tier_id: tier.tier_id, renew: true },
@@ -377,7 +379,7 @@ router.post(
           tier.access_url,
           tier.link_label,
           tier.link_host,
-          `${tier.currency} wallet`,
+          paid.paidWith,
           periodEnd,
           JSON.stringify({ tier_id: tier.tier_id, renew: true }),
         ]
@@ -503,22 +505,23 @@ router.post(
 
       const fee = Number(tier.consultation_fee);
       await ensureUserWallets(req.user!.id);
-      const wallet = await getWallet(req.user!.id, tier.currency);
-      if (!wallet || Number(wallet.available) < fee) {
+      const coverage = await purchaseCoverage(req.user!.id, tier.currency, fee, usdNgnRate());
+      if (!coverage.ok) {
         res.status(400).json({
           success: false,
-          message: `Insufficient ${tier.currency} wallet balance for the $50 consultation fee.`,
-          data: { required: fee, available: wallet ? Number(wallet.available) : 0, currency: tier.currency },
+          message: "Insufficient wallet balance for the consultation fee.",
+          data: { required: fee, available: coverage.available, currency: tier.currency },
         });
         return;
       }
 
       const reference = makeRef("APP");
-      await debitWallet({
+      const paid = await debitPurchase({
         userId: req.user!.id,
         currency: tier.currency,
         amount: fee,
         reference,
+        rate: usdNgnRate(),
         provider: "wallet",
         description: "Private mentorship consultation fee (non-refundable)",
         metadata: { tier_id: "private", consultation: true },
@@ -541,7 +544,7 @@ router.post(
           tier.calendly_url,
           tier.link_label || "Calendly booking",
           tier.link_host || "Calendly",
-          `${tier.currency} wallet`,
+          paid.paidWith,
           JSON.stringify({ consultation: true, non_refundable: true }),
         ]
       );
