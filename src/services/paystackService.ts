@@ -76,6 +76,16 @@ export function fromPaystackAmount(amountMinor: number) {
   return amountMinor / 100;
 }
 
+export function canResolvePaystackAccounts() {
+  return Boolean(payments.paystack.secretKey) && !payments.paystack.mock;
+}
+
+export async function resolvePaystackAccount(accountNumber: string, bankCode: string) {
+  return paystackFetch<{ account_number: string; account_name: string }>(
+    `/bank/resolve?account_number=${encodeURIComponent(accountNumber)}&bank_code=${encodeURIComponent(bankCode)}`
+  );
+}
+
 export async function initializePaystackTransaction(input: {
   email: string;
   amountMajor: number;

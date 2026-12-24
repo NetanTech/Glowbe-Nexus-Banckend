@@ -2,7 +2,7 @@ import express, { Response } from "express";
 import { queryOne } from "../config/database";
 import { authenticateToken, AuthRequest, requireAdmin } from "../middleware/auth";
 import { emailService } from "../services/emailService";
-import { notifyUser, safeNotify } from "../services/notificationService";
+import { emailAllowed, notifyUser, safeNotify } from "../services/notificationService";
 import {
   addAdminReply,
   getAdminTicket,
@@ -80,7 +80,11 @@ router.post("/tickets/:id/reply", async (req: AuthRequest, res: Response) => {
       res.status(404).json({ success: false, message: "Ticket not found" });
       return;
     }
-    if (ticket.userEmail) {
+    const buyer = await queryOne<{ user_id: string }>(
+      `select user_id from support_tickets where reference = $1`,
+      [ticket.ticketId]
+    );
+    if (ticket.userEmail && buyer && (await emailAllowed(buyer.user_id, "support"))) {
       const front = (process.env.FRONTEND_URL || "http://localhost:3000").replace(/\/+$/, "");
       void emailService
         .sendMail(
@@ -92,10 +96,6 @@ router.post("/tickets/:id/reply", async (req: AuthRequest, res: Response) => {
         )
         .catch((err) => console.error("Support reply email failed:", err));
     }
-    const buyer = await queryOne<{ user_id: string }>(
-      `select user_id from support_tickets where reference = $1`,
-      [ticket.ticketId]
-    );
     if (buyer) {
       safeNotify(
         notifyUser({

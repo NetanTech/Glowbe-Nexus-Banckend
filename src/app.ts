@@ -23,9 +23,12 @@ import investmentRoutes from "./routes/investments";
 import supportRoutes from "./routes/support";
 import adminSupportRoutes from "./routes/adminSupport";
 import notificationRoutes from "./routes/notifications";
+import fxRoutes from "./routes/fx";
 import adminNotificationRoutes from "./routes/adminNotifications";
+import payoutRoutes from "./routes/payouts";
 import { isCloudinaryConfigured } from "./config/cloudinary";
 import { startAcademyExpirySchedule } from "./jobs/scheduleAcademyExpiry";
+import { startMaturityReminderSchedule } from "./jobs/scheduleMaturityReminders";
 
 // Fail fast if JWT_SECRET is missing
 getJwtSecret();
@@ -172,6 +175,7 @@ app.get("/", (_req, res) => {
       investments: "/api/investments",
       support: "/api/support",
       adminSupport: "/api/admin/support",
+      fx: "/api/fx",
       notifications: "/api/notifications",
       adminNotifications: "/api/admin/notifications",
     },
@@ -195,8 +199,10 @@ app.use("/api/mentorship", mentorshipRoutes);
 app.use("/api/investments", investmentRoutes);
 app.use("/api/support", supportRoutes);
 app.use("/api/admin/support", adminSupportRoutes);
+app.use("/api/fx", fxRoutes);
 app.use("/api/notifications", notificationRoutes);
 app.use("/api/admin/notifications", adminNotificationRoutes);
+app.use("/api/payout-accounts", payoutRoutes);
 
 // ====================
 // Global error handler
@@ -234,6 +240,7 @@ app.listen(PORT, () => {
   console.log(`Glowbe Nexus Backend running on port ${PORT}`);
   console.log(`Cloudinary: ${isCloudinaryConfigured() ? "configured" : "missing"}`);
   startAcademyExpirySchedule();
+  startMaturityReminderSchedule();
 });
 
 export default app;

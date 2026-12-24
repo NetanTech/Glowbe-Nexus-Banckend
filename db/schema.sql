@@ -21,6 +21,9 @@ create table if not exists public.users (
 );
 
 alter table public.users add column if not exists reset_otp_attempts integer not null default 0;
+alter table public.users add column if not exists display_currency text not null default 'NGN';
+alter table public.users add column if not exists password_changed_at timestamptz;
+alter table public.users add column if not exists deleted_at timestamptz;
 
 -- Authenticator app (TOTP) two-factor auth
 alter table public.users add column if not exists totp_secret text;
@@ -564,4 +567,33 @@ create table if not exists public.notification_preferences (
   prefs jsonb not null,
   updated_at timestamptz not null default now()
 );
+
+create table if not exists public.notification_reminders (
+  reminder_id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.users (user_id) on delete cascade,
+  kind text not null,
+  ref text not null,
+  reminder_key text not null,
+  created_at timestamptz not null default now(),
+  unique (user_id, kind, ref, reminder_key)
+);
+
+create table if not exists public.payout_accounts (
+  payout_account_id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references public.users (user_id) on delete cascade,
+  currency text not null check (currency in ('NGN', 'USD')),
+  kind text not null check (kind in ('bank', 'paypal')),
+  bank_name text,
+  bank_code text,
+  account_type text,
+  account_name text not null,
+  account_last4 text not null,
+  details_encrypted text not null,
+  is_default boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists payout_accounts_user_id_idx
+  on public.payout_accounts (user_id, currency, created_at desc);
 

@@ -18,6 +18,7 @@ import {
   sendAcademyRemoveAccessDigestEmail,
   sendAcademyRenewalOfferEmail,
 } from "../services/emailService";
+import { emailAllowed, notifyUser } from "../services/notificationService";
 
 function frontendBase() {
   return (process.env.FRONTEND_URL || "http://localhost:3000").replace(/\/+$/, "");
@@ -53,16 +54,29 @@ async function sendRenewalOffers() {
   let sent = 0;
   for (const row of rows) {
     const course = await getCourse(row.product_id);
-    if (!course || course.renewal_price == null || Number(course.renewal_price) <= 0 || !row.buyer_email) {
+    if (!course || course.renewal_price == null || Number(course.renewal_price) <= 0) {
       continue;
     }
-    await sendAcademyRenewalOfferEmail({
-      to: row.buyer_email,
-      buyerName: row.buyer_name || "there",
-      courseTitle: row.title,
-      renewalPriceUsd: Number(course.renewal_price),
-      expiresAt: new Date(row.access_ends_at!).toISOString().slice(0, 10),
-      renewUrl: `${frontendBase()}/academy?renew=${encodeURIComponent(row.product_id)}`,
+    const expiresAt = new Date(row.access_ends_at!).toISOString().slice(0, 10);
+    if (row.buyer_email && (await emailAllowed(row.user_id, "courses"))) {
+      await sendAcademyRenewalOfferEmail({
+        to: row.buyer_email,
+        buyerName: row.buyer_name || "there",
+        courseTitle: row.title,
+        renewalPriceUsd: Number(course.renewal_price),
+        expiresAt,
+        renewUrl: `${frontendBase()}/academy?renew=${encodeURIComponent(row.product_id)}`,
+      });
+    }
+    await notifyUser({
+      userId: row.user_id,
+      kind: "courses",
+      category: "Purchases",
+      icon: "link",
+      title: `Renew ${row.title}`,
+      body: `Your access ends on ${expiresAt}. Renew to keep the course.`,
+      href: `/academy?renew=${encodeURIComponent(row.product_id)}`,
+      skipEmail: true,
     });
     await query(
       `update purchases set renewal_offer_sent_at = now(), updated_at = now() where purchase_id = $1`,
@@ -81,12 +95,23 @@ async function notifyExpired(rows: CoursePurchaseRow[]) {
       [row.user_id]
     );
     const u = buyer[0];
-    if (!u?.email) continue;
-    await sendAcademyAccessEndedEmail({
-      to: u.email,
-      buyerName: u.name || "there",
-      courseTitle: row.title,
-      renewUrl: `${frontendBase()}/academy?renew=${encodeURIComponent(row.product_id)}`,
+    if (u?.email && (await emailAllowed(row.user_id, "courses"))) {
+      await sendAcademyAccessEndedEmail({
+        to: u.email,
+        buyerName: u.name || "there",
+        courseTitle: row.title,
+        renewUrl: `${frontendBase()}/academy?renew=${encodeURIComponent(row.product_id)}`,
+      });
+    }
+    await notifyUser({
+      userId: row.user_id,
+      kind: "courses",
+      category: "Purchases",
+      icon: "link",
+      title: `${row.title} access has ended`,
+      body: "Renew the course if you want to keep watching.",
+      href: `/academy?renew=${encodeURIComponent(row.product_id)}`,
+      skipEmail: true,
     });
     sent += 1;
   }

@@ -758,7 +758,7 @@ router.post("/change-password", authenticateToken, async (req: AuthRequest, res:
 
     const nextVersion = (user.token_version || 0) + 1;
     await query(
-      `update users set password = $1, token_version = $2, updated_at = now() where user_id = $3`,
+      `update users set password = $1, token_version = $2, password_changed_at = now(), updated_at = now() where user_id = $3`,
       [await hashPassword(newPassword), nextVersion, user.user_id]
     );
     await revokeAllSessions(user.user_id);

@@ -415,6 +415,143 @@ router.post(
   }
 );
 
+function academyTestEnabled() {
+  const flag = (process.env.ACADEMY_TEST_PURCHASE || "").trim().toLowerCase();
+  if (flag === "0" || flag === "false" || flag === "off") return false;
+  return process.env.NODE_ENV !== "production" || flag === "1" || flag === "true";
+}
+
+router.post("/test-purchase", authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!academyTestEnabled()) {
+      res.status(404).json({ success: false, message: "Not found" });
+      return;
+    }
+    const courseId = String(req.body?.courseId || "").trim();
+    const course = courseId ? await getCourse(courseId) : (await listActiveCourses())[0];
+    if (!course) {
+      res.status(404).json({ success: false, message: "Course not found" });
+      return;
+    }
+    const googleEmail =
+      typeof req.body?.googleEmail === "string" && req.body.googleEmail.trim()
+        ? req.body.googleEmail.trim().toLowerCase()
+        : req.user!.email;
+    const reference = makeOrderRef();
+    const accessEndsAt =
+      course.access_type === "days" && course.access_days
+        ? new Date(Date.now() + course.access_days * 24 * 60 * 60 * 1000)
+        : null;
+    const unlocked = await unlockedCoursesFor(course);
+    const grant = Boolean(req.body?.grant);
+    const purchase = await queryOne<CoursePurchaseRow>(
+      `insert into purchases (
+         user_id, category, product_id, title, badge, currency, amount, status,
+         reference, access_url, link_label, link_host, plan, paid_with,
+         access_ends_at, google_email, access_status, granted_at, is_renewal, metadata
+       ) values (
+         $1, 'Courses', $2, $3, $4, 'USD', 0.01, $5,
+         $6, $7, $8, $9, $10, 'Test',
+         $11, $12, $13, $14, false, $15::jsonb
+       )
+       returning *`,
+      [
+        req.user!.id,
+        course.course_id,
+        course.title,
+        course.badge,
+        accessStatusToPurchaseStatus(grant ? "granted" : "pending"),
+        reference,
+        grant ? playlistFor(course) : "",
+        "YouTube playlist",
+        "YouTube",
+        course.access_type === "lifetime" ? "Lifetime access" : `${course.access_days}-day access`,
+        accessEndsAt,
+        googleEmail,
+        grant ? "granted" : "pending",
+        grant ? new Date() : null,
+        JSON.stringify({ course_id: course.course_id, test: true }),
+      ]
+    );
+    safeNotify(
+      notifyUser({
+        userId: req.user!.id,
+        kind: "courses",
+        category: "Purchases",
+        icon: "link",
+        title: grant ? "Your course link is ready" : "Course payment received",
+        body: grant
+          ? `${course.title} is available in My Purchases.`
+          : `${course.title} is pending access. We will tell you when the link is ready.`,
+        href: "/purchases",
+      })
+    );
+    res.status(201).json({
+      success: true,
+      message: grant ? "Test purchase is ready on My Purchases." : "Test purchase is waiting for access.",
+      data: { purchase: serializePurchase(purchase!, unlocked) },
+    });
+  } catch (error) {
+    console.error("Academy test purchase error:", error);
+    res.status(500).json({ success: false, message: "Could not create the test purchase" });
+  }
+});
+
+router.post("/test-grant", authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!academyTestEnabled()) {
+      res.status(404).json({ success: false, message: "Not found" });
+      return;
+    }
+    const purchaseId = String(req.body?.purchaseId || "").trim();
+    const purchase = await queryOne<CoursePurchaseRow>(
+      `select * from purchases
+       where user_id = $1 and category = 'Courses'
+         and ($2 = '' or purchase_id::text = $2)
+         and access_status = 'pending'
+       order by created_at desc
+       limit 1`,
+      [req.user!.id, purchaseId]
+    );
+    if (!purchase) {
+      res.status(404).json({ success: false, message: "No pending course purchase to grant" });
+      return;
+    }
+    const course = await getCourse(purchase.product_id);
+    const updated = await queryOne<CoursePurchaseRow>(
+      `update purchases set
+         access_status = 'granted',
+         status = $2,
+         granted_at = now(),
+         access_url = $3,
+         updated_at = now()
+       where purchase_id = $1
+       returning *`,
+      [purchase.purchase_id, accessStatusToPurchaseStatus("granted"), course ? playlistFor(course) : ""]
+    );
+    const unlocked = course ? await unlockedCoursesFor(course) : [];
+    safeNotify(
+      notifyUser({
+        userId: req.user!.id,
+        kind: "courses",
+        category: "Purchases",
+        icon: "link",
+        title: "Your course link is ready",
+        body: `${purchase.title} is available in My Purchases.`,
+        href: "/purchases",
+      })
+    );
+    res.json({
+      success: true,
+      message: "Test access granted. Open My Purchases.",
+      data: { purchase: serializePurchase(updated!, unlocked) },
+    });
+  } catch (error) {
+    console.error("Academy test grant error:", error);
+    res.status(500).json({ success: false, message: "Could not grant the test purchase" });
+  }
+});
+
 router.get("/purchases", authenticateToken, async (req: AuthRequest, res: Response) => {
   try {
     await query(

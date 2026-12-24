@@ -17,7 +17,7 @@ import {
 import {
   sendAcademyCourseReadyEmail,
 } from "../services/emailService";
-import { notifyUser, safeNotify } from "../services/notificationService";
+import { emailAllowed, notifyUser, safeNotify } from "../services/notificationService";
 
 const router = express.Router();
 
@@ -235,7 +235,7 @@ router.post("/access/:purchaseId/grant", async (req: AuthRequest, res: Response)
     const bought = await getCourse(purchase.product_id);
     const unlocked = bought ? await unlockedCoursesFor(bought) : [];
     const buyerEmail = purchase.buyer_email || "";
-    if (buyerEmail) {
+    if (buyerEmail && (await emailAllowed(purchase.user_id, "courses"))) {
       void sendAcademyCourseReadyEmail({
         to: buyerEmail,
         buyerName: purchase.buyer_name || "there",

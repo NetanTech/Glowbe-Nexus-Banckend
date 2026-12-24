@@ -11,6 +11,7 @@
     "db:check": "ts-node src/scripts/checkDatabase.ts",
     "db:migrate": "ts-node src/scripts/migrate.ts",
     "job:academy-expiry": "ts-node --transpile-only src/jobs/academyExpiry.ts",
+    "job:maturity-reminders": "ts-node --transpile-only src/jobs/maturityReminders.ts",
     "test": "echo \"No tests configured\""
   },
   "keywords": [],

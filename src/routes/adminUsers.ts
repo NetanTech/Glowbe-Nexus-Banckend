@@ -27,6 +27,7 @@ type UserListRow = {
   identity_country: string | null;
   bvn_last4: string | null;
   identity_submitted_at: string | null;
+  display_currency: "NGN" | "USD" | null;
   created_at: string;
   updated_at: string;
   wallet_usd_available: string | null;
@@ -121,7 +122,7 @@ function serializeListUser(row: UserListRow) {
     investmentsValue: `${invCount}`,
     joined: row.created_at,
     lastSignIn: row.updated_at,
-    displayCurrency: "USD" as const,
+    displayCurrency: row.display_currency === "USD" ? "USD" : "NGN",
     status: uiStatus(row.account_status),
     accountStatus: row.account_status,
     role: row.role,
@@ -180,7 +181,7 @@ router.get("/", async (req: AuthRequest, res: Response) => {
       `select
          u.user_id, u.name, u.email, u.phone_number, u.role, u.email_verified,
          u.account_status, u.profile_picture, u.identity_country, u.bvn_last4,
-         u.identity_submitted_at, u.created_at, u.updated_at,
+         u.identity_submitted_at, u.display_currency, u.created_at, u.updated_at,
          w_usd.available as wallet_usd_available,
          w_usd.locked as wallet_usd_locked,
          w_usd.pending as wallet_usd_pending,
@@ -265,7 +266,7 @@ router.get("/:userId", async (req: AuthRequest, res: Response) => {
       `select
          u.user_id, u.name, u.email, u.phone_number, u.role, u.email_verified,
          u.account_status, u.profile_picture, u.identity_country, u.bvn_last4,
-         u.identity_submitted_at, u.created_at, u.updated_at,
+         u.identity_submitted_at, u.display_currency, u.created_at, u.updated_at,
          w_usd.available as wallet_usd_available,
          w_usd.locked as wallet_usd_locked,
          w_usd.pending as wallet_usd_pending,

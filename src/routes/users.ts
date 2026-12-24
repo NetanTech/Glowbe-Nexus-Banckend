@@ -3,7 +3,9 @@ import express, { NextFunction, Response } from "express";
 import multer from "multer";
 import { authStrictLimiter } from "../middleware/rateLimit";
 import type { UploadApiResponse } from "cloudinary";
-import { queryOne } from "../config/database";
+import { query, queryOne } from "../config/database";
+import { emailService } from "../services/emailService";
+import { revokeAllSessions } from "../services/sessionService";
 import { authenticateToken, AuthRequest } from "../middleware/auth";
 import { avatarFolder, getCloudinary, isCloudinaryConfigured } from "../config/cloudinary";
 import { notifyAdmins, notifyUser, safeNotify } from "../services/notificationService";
@@ -140,6 +142,296 @@ function ageOn(dob: Date, today = new Date()) {
   if (beforeBirthday) age -= 1;
   return age;
 }
+
+router.put("/me/display-currency", authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const currency = String(req.body?.currency || "").trim().toUpperCase();
+    if (currency !== "NGN" && currency !== "USD") {
+      res.status(400).json({ success: false, message: "Display currency must be NGN or USD." });
+      return;
+    }
+
+    const user = await queryOne<PublicUser>(
+      `update users
+       set display_currency = $1, updated_at = now()
+       where user_id = $2
+       returning ${PUBLIC_USER_FIELDS}`,
+      [currency, req.user!.id]
+    );
+
+    if (!user) {
+      res.status(404).json({ success: false, message: "User not found" });
+      return;
+    }
+
+    res.json({
+      success: true,
+      message: "Display currency saved",
+      data: { user },
+    });
+  } catch (error) {
+    console.error("Display currency error:", error);
+    res.status(500).json({ success: false, message: "Could not save display currency" });
+  }
+});
+
+function formatMoney(amount: number, currency: string) {
+  const value = amount.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return currency === "USD" ? `$${value}` : `₦${value}`;
+}
+
+router.get("/me/security", authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const row = await queryOne<{ password: string | null; password_changed_at: string | null }>(
+      `select password, password_changed_at from users where user_id = $1`,
+      [req.user!.id]
+    );
+    if (!row) {
+      res.status(404).json({ success: false, message: "User not found" });
+      return;
+    }
+    res.json({
+      success: true,
+      data: {
+        hasPassword: typeof row.password === "string" && row.password.trim().length > 0,
+        passwordChangedAt: row.password_changed_at,
+      },
+    });
+  } catch (error) {
+    console.error("Security profile error:", error);
+    res.status(500).json({ success: false, message: "Could not load security details" });
+  }
+});
+
+router.get("/me/export", authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = req.user!.id;
+    const [profile, wallets, ledger, investments, purchases, subscriptions, payouts, sessions, notifications] =
+      await Promise.all([
+        queryOne(`select ${PUBLIC_USER_FIELDS} from users where user_id = $1`, [userId]),
+        query(
+          `select currency, available, locked, pending, created_at, updated_at from wallets where user_id = $1 order by currency`,
+          [userId]
+        ),
+        query(
+          `select currency, entry_type, amount, reference, provider, description, created_at
+           from wallet_ledger where user_id = $1 order by created_at desc limit 500`,
+          [userId]
+        ),
+        query(
+          `select reference, portfolio_name, currency, principal, rate, tenure_years, projected_maturity,
+                  status, starts_at, matures_at, created_at
+           from investments where user_id = $1 order by created_at desc`,
+          [userId]
+        ),
+        query(
+          `select category, title, currency, amount, status, reference, plan, paid_with, access_starts_at, access_ends_at, created_at
+           from purchases where user_id = $1 order by created_at desc`,
+          [userId]
+        ),
+        query(
+          `select tier_id, status, amount, currency, reference, current_period_start, current_period_end,
+                  cancel_at_period_end, member_since
+           from subscriptions where user_id = $1 order by created_at desc`,
+          [userId]
+        ),
+        query(
+          `select currency, kind, bank_name, account_type, account_name, account_last4, is_default, created_at
+           from payout_accounts where user_id = $1 order by created_at desc`,
+          [userId]
+        ),
+        query(
+          `select user_agent, ip, created_at, last_seen_at, revoked_at
+           from user_sessions where user_id = $1 order by created_at desc limit 50`,
+          [userId]
+        ),
+        query(
+          `select kind, category, title, body, created_at, read_at
+           from notifications where recipient_id = $1 and audience = 'user'
+           order by created_at desc limit 200`,
+          [userId]
+        ),
+      ]);
+
+    if (!profile) {
+      res.status(404).json({ success: false, message: "User not found" });
+      return;
+    }
+
+    const exportedAt = new Date().toISOString();
+    const payload = {
+      exportedAt,
+      profile,
+      wallets,
+      ledger,
+      investments,
+      purchases,
+      subscriptions,
+      payoutAccounts: payouts,
+      sessions,
+      notifications,
+    };
+
+    const email = req.user!.email;
+    emailService
+      .sendMail(
+        email,
+        "Your Glowbe Nexus data export",
+        `<p>Your Glowbe Nexus data export is ready. A copy was downloaded in the app on ${exportedAt}.</p>`,
+        `Your Glowbe Nexus data export is ready. A copy was downloaded in the app on ${exportedAt}.`,
+        "data-export"
+      )
+      .catch((error) => console.error("Data export email failed:", error));
+
+    safeNotify(
+      notifyUser({
+        userId,
+        kind: "sensitive",
+        category: "Security",
+        icon: "monitor",
+        title: "Data export ready",
+        body: "Your account data export was downloaded.",
+        href: "/settings?tab=profile",
+        skipEmail: true,
+      })
+    );
+
+    res.json({ success: true, message: "Export ready", data: payload });
+  } catch (error) {
+    console.error("Data export error:", error);
+    res.status(500).json({ success: false, message: "Could not export your data right now." });
+  }
+});
+
+router.get("/me/deletion-check", authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = req.user!.id;
+    const [wallets, investments, subscriptions] = await Promise.all([
+      query<{ currency: string; available: string; locked: string; pending: string }>(
+        `select currency, available, locked, pending from wallets where user_id = $1`,
+        [userId]
+      ),
+      query<{ count: string }>(
+        `select count(*)::text as count from investments where user_id = $1 and status in ('active', 'notice')`,
+        [userId]
+      ),
+      query<{ tier_id: string; status: string }>(
+        `select tier_id, status from subscriptions where user_id = $1 and status = 'active'`,
+        [userId]
+      ),
+    ]);
+
+    const blockers: { icon: string; title: string; detail: string; action: string; href: string }[] = [];
+    const held = wallets
+      .map((wallet) => ({
+        currency: wallet.currency,
+        total: Number(wallet.available) + Number(wallet.locked) + Number(wallet.pending),
+      }))
+      .filter((wallet) => wallet.total > 0);
+
+    if (held.length) {
+      blockers.push({
+        icon: "wallet",
+        title: "Withdraw your wallet balances",
+        detail: held.map((wallet) => `${formatMoney(wallet.total, wallet.currency)} in ${wallet.currency}`).join(" and "),
+        action: "Withdraw",
+        href: "/wallet",
+      });
+    }
+
+    const activeInvestments = Number(investments[0]?.count || 0);
+    if (activeInvestments > 0) {
+      blockers.push({
+        icon: "layers",
+        title: `${activeInvestments} active investment${activeInvestments === 1 ? "" : "s"}`,
+        detail: "They must mature or complete an early-exit notice",
+        action: "View",
+        href: "/investments",
+      });
+    }
+
+    if (subscriptions.length) {
+      blockers.push({
+        icon: "people",
+        title: "Active mentorship subscription",
+        detail: "Cancel it so you're not charged again",
+        action: "Cancel",
+        href: "/purchases",
+      });
+    }
+
+    res.json({ success: true, data: { blockers, canDelete: blockers.length === 0 } });
+  } catch (error) {
+    console.error("Deletion check error:", error);
+    res.status(500).json({ success: false, message: "Could not check your account right now." });
+  }
+});
+
+router.post("/me/deletion", authenticateToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = req.user!.id;
+    const [wallets, investments, subscriptions] = await Promise.all([
+      query<{ available: string; locked: string; pending: string }>(
+        `select available, locked, pending from wallets where user_id = $1`,
+        [userId]
+      ),
+      queryOne<{ count: string }>(
+        `select count(*)::text as count from investments where user_id = $1 and status in ('active', 'notice')`,
+        [userId]
+      ),
+      queryOne<{ count: string }>(
+        `select count(*)::text as count from subscriptions where user_id = $1 and status = 'active'`,
+        [userId]
+      ),
+    ]);
+
+    const held = wallets.some(
+      (wallet) => Number(wallet.available) + Number(wallet.locked) + Number(wallet.pending) > 0
+    );
+    if (held || Number(investments?.count || 0) > 0 || Number(subscriptions?.count || 0) > 0) {
+      res.status(400).json({
+        success: false,
+        message: "Clear wallet balances, investments, and subscriptions before deleting this account.",
+      });
+      return;
+    }
+
+    const user = await queryOne<{ email: string; token_version: number | null }>(
+      `select email, token_version from users where user_id = $1`,
+      [userId]
+    );
+    if (!user) {
+      res.status(404).json({ success: false, message: "User not found" });
+      return;
+    }
+
+    await query(
+      `update users
+       set account_status = 'suspended',
+           deleted_at = now(),
+           token_version = coalesce(token_version, 0) + 1,
+           updated_at = now()
+       where user_id = $1`,
+      [userId]
+    );
+    await revokeAllSessions(userId);
+
+    emailService
+      .sendMail(
+        user.email,
+        "Your Glowbe Nexus account is closed",
+        "<p>Your Glowbe Nexus account has been closed. Transaction records we must keep by law are retained securely.</p>",
+        "Your Glowbe Nexus account has been closed. Transaction records we must keep by law are retained securely.",
+        "account-deleted"
+      )
+      .catch((error) => console.error("Account deletion email failed:", error));
+
+    res.json({ success: true, message: "Account deleted" });
+  } catch (error) {
+    console.error("Account deletion error:", error);
+    res.status(500).json({ success: false, message: "Could not delete your account right now." });
+  }
+});
 
 router.post(
   "/me/identity",
