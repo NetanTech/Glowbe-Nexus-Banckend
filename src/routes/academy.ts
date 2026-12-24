@@ -9,6 +9,7 @@ import {
   getCourse,
   listActiveCourses,
   ngnFromUsd,
+  parseFeatures,
   parseVideoIds,
   playlistFor,
   unlockedCoursesFor,
@@ -51,6 +52,7 @@ function serializeCourse(row: AcademyCourseRow) {
     level: row.level,
     levelRank: row.level_rank,
     description: row.description,
+    features: parseFeatures(row.features),
     badge: row.badge,
     imageUrl: row.image_url,
     price,
@@ -264,8 +266,17 @@ router.post(
         return;
       }
 
-      const wallet = await getWallet(req.user!.id, "USD");
-      const available = wallet ? Number(wallet.available) : 0;
+      const requestedWallet = String(req.body?.walletCurrency || "USD").toUpperCase();
+      if (requestedWallet !== "NGN" && requestedWallet !== "USD") {
+        res.status(400).json({
+          success: false,
+          message: "Choose the NGN wallet or the USD wallet.",
+          field: "walletCurrency",
+        });
+        return;
+      }
+      const walletCurrency = requestedWallet as "NGN" | "USD";
+
       if (isRenewal && (course.renewal_price == null || Number(course.renewal_price) <= 0)) {
         res.status(400).json({
           success: false,
@@ -274,12 +285,12 @@ router.post(
         return;
       }
 
-      const price =
+      const priceUsd =
         isRenewal && course.renewal_price != null
           ? Number(course.renewal_price)
           : Number(course.price);
 
-      if (!(price > 0)) {
+      if (!(priceUsd > 0)) {
         res.status(400).json({
           success: false,
           message: "This course price is not available yet. Contact support.",
@@ -287,11 +298,15 @@ router.post(
         return;
       }
 
-      if (available < price) {
+      const chargeAmount = walletCurrency === "NGN" ? ngnFromUsd(priceUsd) : priceUsd;
+      const wallet = await getWallet(req.user!.id, walletCurrency);
+      const available = wallet ? Number(wallet.available) : 0;
+
+      if (available < chargeAmount) {
         res.status(400).json({
           success: false,
-          message: `Insufficient USD wallet balance. Fund your USD wallet to buy this course.`,
-          data: { required: price, available, currency: "USD" },
+          message: `Insufficient ${walletCurrency} wallet balance. Fund your ${walletCurrency} wallet to buy this course.`,
+          data: { required: chargeAmount, available, currency: walletCurrency },
         });
         return;
       }
@@ -305,8 +320,8 @@ router.post(
       try {
         await debitWallet({
           userId: req.user!.id,
-          currency: "USD",
-          amount: price,
+          currency: walletCurrency,
+          amount: chargeAmount,
           reference,
           provider: "wallet",
           description: `Academy: ${course.title}${isRenewal ? " (renewal)" : ""}`,
@@ -314,6 +329,9 @@ router.post(
             course_id: course.course_id,
             category: "Courses",
             is_renewal: isRenewal,
+            price_usd: priceUsd,
+            fx_rate: usdNgnRate(),
+            wallet_currency: walletCurrency,
           },
         });
       } catch (error) {
@@ -344,15 +362,15 @@ router.post(
           course.course_id,
           course.title,
           course.badge,
-          "USD",
-          price,
+          walletCurrency,
+          chargeAmount,
           accessStatusToPurchaseStatus("pending"),
           reference,
           "",
           "YouTube playlist",
           "YouTube",
           plan,
-          "USD wallet",
+          walletCurrency === "NGN" ? "NGN wallet" : "USD wallet",
           accessEndsAt,
           googleEmail,
           isRenewal,
@@ -360,6 +378,9 @@ router.post(
             course_id: course.course_id,
             unlocked_course_ids: unlocked.map((c) => c.course_id),
             wallet_tx_id: reference,
+            price_usd: priceUsd,
+            fx_rate: usdNgnRate(),
+            wallet_currency: walletCurrency,
           }),
         ]
       );

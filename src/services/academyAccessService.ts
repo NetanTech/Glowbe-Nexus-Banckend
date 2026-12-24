@@ -18,6 +18,7 @@ export type AcademyCourseRow = {
   access_url: string;
   youtube_playlist_url: string;
   video_ids: unknown;
+  features: unknown;
   link_label: string;
   link_host: string;
   active: boolean;
@@ -64,6 +65,21 @@ const LEVEL_RANK: Record<string, number> = {
 export function courseLevelRank(course: Pick<AcademyCourseRow, "course_id" | "level_rank">) {
   if (course.level_rank != null) return Number(course.level_rank);
   return LEVEL_RANK[course.course_id] || 1;
+}
+
+export function parseFeatures(raw: unknown): string[] {
+  if (Array.isArray(raw)) return raw.map(String).map((item) => item.trim()).filter(Boolean);
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.map(String).map((item) => item.trim()).filter(Boolean);
+      }
+    } catch {
+      return [];
+    }
+  }
+  return [];
 }
 
 export function parseVideoIds(raw: unknown): string[] {

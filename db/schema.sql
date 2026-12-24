@@ -202,13 +202,13 @@ insert into public.academy_courses (
     'foundation',
     'Foundation',
     'Beginner',
-    'Build a solid starting point in financial markets, from forex fundamentals and trading terminology to chart analysis, risk management, and trading psychology.',
+    'Master the fundamentals of forex trading, from understanding currency pairs and reading charts to managing risk and developing the right trading mindset.',
     'Course 01',
     '/assets/course-foundation.webp',
-    79,
+    129,
     'USD',
-    'days',
-    180,
+    'lifetime',
+    null,
     'https://drive.google.com/drive/folders/foundation-demo',
     'Google Drive folder',
     'Google Drive',
@@ -218,13 +218,13 @@ insert into public.academy_courses (
     'market-mastery',
     'Market Mastery',
     'Intermediate',
-    'Build on your existing knowledge with deeper market-structure concepts, multi-timeframe analysis, trade setups, backtesting, and risk management.',
+    'Build on your foundational knowledge with practical lessons in market structure, multi-timeframe analysis, trade setups, backtesting and risk management.',
     'Course 02',
     '/assets/course-mastery.webp',
-    149,
+    249,
     'USD',
-    'days',
-    180,
+    'lifetime',
+    null,
     'https://drive.google.com/drive/folders/1Gx7kQm3VtYpR8sLw2',
     'Google Drive folder',
     'Google Drive',
@@ -233,12 +233,12 @@ insert into public.academy_courses (
   (
     'advanced-strategy',
     'Advanced Strategy',
-    'Expert',
-    'Explore advanced market analysis, strategy development, trade management, portfolio-level risk, drawdown management, and performance analytics.',
+    'Advanced',
+    'Develop a structured trading approach through advanced market analysis, strategy development, trade management, portfolio risk management and performance evaluation.',
     'Course 03',
     '/assets/course-advanced.webp',
-    300000,
-    'NGN',
+    397,
+    'USD',
     'lifetime',
     null,
     'https://www.youtube.com/playlist?list=advanced-strategy-demo',
@@ -451,6 +451,45 @@ set
   link_label = 'YouTube playlist',
   updated_at = now()
 where course_id in ('foundation', 'market-mastery', 'advanced-strategy');
+
+alter table public.academy_courses
+  add column if not exists features jsonb not null default '[]'::jsonb;
+
+update public.academy_courses
+set
+  level = 'Beginner',
+  description = 'Master the fundamentals of forex trading, from understanding currency pairs and reading charts to managing risk and developing the right trading mindset.',
+  price = 129,
+  currency = 'USD',
+  access_type = 'lifetime',
+  access_days = null,
+  features = '["Forex fundamentals","Trading terminology","Chart analysis","Risk management","Trading psychology"]'::jsonb,
+  updated_at = now()
+where course_id = 'foundation';
+
+update public.academy_courses
+set
+  level = 'Intermediate',
+  description = 'Build on your foundational knowledge with practical lessons in market structure, multi-timeframe analysis, trade setups, backtesting and risk management.',
+  price = 249,
+  currency = 'USD',
+  access_type = 'lifetime',
+  access_days = null,
+  features = '["Everything in Foundation","Market structure","Multi-timeframe analysis","Trade setups","Strategy backtesting","Risk management"]'::jsonb,
+  updated_at = now()
+where course_id = 'market-mastery';
+
+update public.academy_courses
+set
+  level = 'Advanced',
+  description = 'Develop a structured trading approach through advanced market analysis, strategy development, trade management, portfolio risk management and performance evaluation.',
+  price = 397,
+  currency = 'USD',
+  access_type = 'lifetime',
+  access_days = null,
+  features = '["Everything in Foundation","Everything in Market Mastery","Advanced market analysis","Strategy development","Portfolio risk management","Drawdown management","Performance analytics"]'::jsonb,
+  updated_at = now()
+where course_id = 'advanced-strategy';
 
 alter table public.purchases
   add column if not exists google_email text,
